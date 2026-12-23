@@ -7,7 +7,7 @@
     "build": "node esbuild.config.mjs",
     "dev": "node esbuild.config.mjs --watch",
     "typecheck": "tsc -noEmit",
-    "test": "node scripts/test-core.mjs && node scripts/test-migration-exec.mjs && node scripts/test-data-store.mjs"
+    "test": "node scripts/test-core.mjs && node scripts/test-migration-exec.mjs && node scripts/test-data-store.mjs && node scripts/test-color.mjs"
   },
   "keywords": [],
   "author": "",

@@ -16,6 +16,7 @@ import {
 	emptyRecord,
 	entryKeyFor,
 	normalizeHeadingKey,
+	normalizeWhitespace,
 	parseDepthFile,
 	remapPath,
 	resolveEntryKey,
@@ -38,13 +39,19 @@ function buildLookup(
 	norms: ReadonlySet<string>,
 ): FileLookup {
 	const lookup: FileLookup = new Map();
-	for (const [key, rawDepth] of Object.entries(entries)) {
+	// 排序遍历 + 先到者胜：多个键解析到同一 (text, occurrence) 时
+	// 胜者与键序无关——冷热加载路径表现一致（终验项）。
+	for (const key of Object.keys(entries).sort()) {
+		const rawDepth = entries[key];
 		// 非法深度值（外部手写笔误）保留在数据中但不参与渲染。
 		const depth = asDepth(rawDepth);
 		if (!depth) continue;
 		const { text, occurrence } = resolveEntryKey(key, norms);
 		if (!lookup.has(text)) lookup.set(text, new Map());
-		lookup.get(text)?.set(occurrence, depth);
+		const byOccurrence = lookup.get(text);
+		if (byOccurrence && !byOccurrence.has(occurrence)) {
+			byOccurrence.set(occurrence, depth);
+		}
 	}
 	return lookup;
 }
@@ -235,13 +242,17 @@ export class DepthStore {
 
 	/**
 	 * 渲染层查询：某文件中规范化文本 text 的第 occurrence 次出现的深度。
+	 * **调用契约：text 必须是键空间终值**（扫描管线的 normalized 输出或
+	 * 渲染 DOM 的 normalizeWhitespace(textContent)）——这里只做空白规范化，
+	 * 不再跑实体解码/剥行内标记：decodeHtmlEntities 不是幂等函数，
+	 * 对已解码文本再解一次会把 `&lt;` 渲染文本错误坍缩成 `<`（终验项）。
 	 * 严格按 occurrence 匹配——v2 契约是「无后缀键只指第 1 次出现」，
 	 * 绝不能兜底染色同文本的其他重复标题。
 	 */
 	lookupDepth(path: string, text: string, occurrence: number): Depth | null {
 		const lookup = this.lookupForPath(path);
 		if (!lookup) return null;
-		const byOccurrence = lookup.get(normalizeHeadingKey(text));
+		const byOccurrence = lookup.get(normalizeWhitespace(text));
 		if (!byOccurrence) return null;
 		return byOccurrence.get(occurrence) ?? null;
 	}
@@ -254,7 +265,8 @@ export class DepthStore {
 	 */
 	canonicalKey(path: string, normalizedText: string, occurrence: number): string {
 		const entries = this.data[path];
-		const norm = normalizeHeadingKey(normalizedText);
+		// 与 lookupDepth 同一契约：输入已是键空间终值，不再二次规范化。
+		const norm = normalizeWhitespace(normalizedText);
 		if (entries) {
 			const norms = this.normsForPath(path);
 			// 排序后遍历：多个键规范化到同一目标时结果确定性，

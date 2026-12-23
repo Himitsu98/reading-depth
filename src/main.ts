@@ -2,13 +2,13 @@
  * reading-depth 插件入口：数据文件接线、三处渲染上色
  * （阅读模式/编辑模式 Live Preview/大纲）、切换命令、迁移命令、设置页。
  */
-import type { Editor } from "obsidian";
+import type { Editor, MarkdownSectionInformation } from "obsidian";
 import { MarkdownView, Modal, Notice, Plugin, TFile } from "obsidian";
 import type { EditorView } from "@codemirror/view";
 import { rdDataVersionEffect, rdInvalidatePathEffect, readingDepthExtension } from "./cm-extension";
 import { DATA_FILE, DepthStore } from "./data-store";
 import type { Depth } from "./core";
-import { asDepth, diffScanAgainstData, normalizeWhitespace } from "./core";
+import { asDepth, diffScanAgainstData, normalizeHeadingKey, normalizeWhitespace } from "./core";
 import { computeMigrationKeyRemaps, scanAtxLines, scanMarkdownHeadings } from "./markdown-scan";
 import { removeTagsWithBackup, scanVaultForMigration } from "./migration";
 import type { MigrationApplyResult, MigrationScan } from "./migration";
@@ -27,63 +27,24 @@ interface EditorWithCm extends Editor {
 }
 
 /**
- * 阅读模式 occurrence 簿记（reviewer 实测证伪 data-line 方案后的替换设计）：
- * Obsidian 分段懒渲染——跳到中段时首个 chunk 不含前面的同名标题，
- * 纯 chunk 内计数必然错位。这里是跨 chunk 的分配器：
- * 同一文件内、同一文本的标题按到达顺序分配全文件唯一序号（1 起递增），
- * 序号通过 dataset.rdOcc 写在元素上；元素重渲染时重新分配。
- * 正确性依赖：postprocessor 按文件顺序被调用（chunks 顺序渲染）。
- * 中途跳转时前面的标题不会出现 → 第一处可见的同文本标题拿到序号 1，
- * 可能错色；随滚动到顶部重渲染后自愈。这是无源行号可用时的最好近似，
- * 比「每个 chunk 都从 1 数」严格更好（顺序滚动场景完全正确）。
+ * 阅读模式 occurrence 的无状态精确解（终验后替换簿记方案）：
+ * ctx.getSectionInfo(el) 给出该渲染 chunk 的源文本与起始行号（公开 API）。
+ * 用共享 ATX 扫描器扫 chunk 源文本、与 DOM 中的标题元素按顺序配对，
+ * 得到每个标题的绝对源行号，再查 metadataCache 全文件标题序号表。
+ * 懒渲染/中途跳转/重渲染/popout/嵌入多根全部免疫——每次都从源文本重算，
+ * 没有任何跨调用的累积状态。getSectionInfo 缺失（嵌入/hover 预览）时
+ * 退化为 chunk 内 DOM 计数。
  */
-interface PreviewFileState {
-	/** 元素序号簿：已分配过的元素（用于区分重渲染与重复处理）。 */
-	assigned: Set<HTMLElement>;
-	/** 文本 → 已分配的最大序号。 */
-	counts: Map<string, number>;
-}
-
-/** 各文件独立簿记：path → 状态。元素随 DOM 销毁由 prune 清理。 */
-class PreviewOccurrenceLedger {
-	private readonly files = new Map<string, PreviewFileState>();
-
-	/** 给 chunk 内全部标题分配/确认序号。 */
-	assign(path: string, headings: HTMLElement[]): Map<HTMLElement, number> {
-		let state = this.files.get(path);
-		if (!state) {
-			state = { assigned: new Set(), counts: new Map() };
-			this.files.set(path, state);
-		}
-		// 清理已脱离文档的元素条目（渲染替换后旧元素不再出现）。
-		for (const el of state.assigned) {
-			if (!el.isConnected) state.assigned.delete(el);
-		}
-		const result = new Map<HTMLElement, number>();
-		for (const heading of headings) {
-			const existing = heading.dataset.rdOcc;
-			if (existing !== undefined && state.assigned.has(heading)) {
-				// 同一元素重复处理（嵌入块逐块回调）：沿用它已有的序号。
-				const n = parseInt(existing, 10);
-				if (!Number.isNaN(n)) {
-					result.set(heading, n);
-					continue;
-				}
-			}
-			const text = normalizeWhitespace(heading.textContent ?? "");
-			const n = (state.counts.get(text) ?? 0) + 1;
-			state.counts.set(text, n);
-			heading.dataset.rdOcc = String(n);
-			state.assigned.add(heading);
-			result.set(heading, n);
-		}
-		return result;
+function chunkLocalOccurrences(el: HTMLElement): Map<HTMLElement, number> {
+	const occurrenceOf = new Map<HTMLElement, number>();
+	const counts = new Map<string, number>();
+	for (const h of el.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) {
+		const text = normalizeWhitespace(h.textContent ?? "");
+		const n = (counts.get(text) ?? 0) + 1;
+		counts.set(text, n);
+		occurrenceOf.set(h, n);
 	}
-
-	/** 文件内容变化后重置：序号空间随文本世界作废。 */
-	invalidate(path: string): void {
-		this.files.delete(path);
-	}
+	return occurrenceOf;
 }
 
 /**
@@ -115,7 +76,6 @@ export default class ReadingDepthPlugin extends Plugin {
 	settings: ReadingDepthSettings = { ...DEFAULT_SETTINGS };
 	readonly store = new DepthStore(this.app);
 	private readonly outline = new OutlineColorer();
-	private readonly previewLedger = new PreviewOccurrenceLedger();
 	private colorVariables: ColorVariableHandle | null = null;
 	private reloadTimer: ReturnType<typeof setTimeout> | null = null;
 	/** metadata 修订号：与 store.version 合成 CM 重建信号，保证 effect 值单调变化。 */
@@ -139,7 +99,9 @@ export default class ReadingDepthPlugin extends Plugin {
 			}),
 		);
 
-		this.registerMarkdownPostProcessor((el, ctx) => this.colorPreviewHeadings(el, ctx.sourcePath));
+		this.registerMarkdownPostProcessor((el, ctx) =>
+			this.colorPreviewHeadings(el, ctx.sourcePath, ctx.getSectionInfo(el)),
+		);
 
 		this.registerEvent(
 			this.app.vault.on("modify", (file) => {
@@ -159,8 +121,6 @@ export default class ReadingDepthPlugin extends Plugin {
 					return;
 				}
 				this.store.invalidateNorms(oldPath);
-				this.previewLedger.invalidate(oldPath);
-				this.previewLedger.invalidate(file.path);
 				this.invalidateCmPaths();
 				void this.store.renamePath(oldPath, file.path).then(
 					(result) => {
@@ -185,8 +145,6 @@ export default class ReadingDepthPlugin extends Plugin {
 			this.app.metadataCache.on("changed", (file) => {
 				if (!(file instanceof TFile)) return;
 				this.store.invalidateNorms(file.path);
-				// 标题文本变化后序号空间作废：重渲染时从头分配。
-				this.previewLedger.invalidate(file.path);
 				// 标题文本变化会改变键解析（#N 后缀依据），正在显示的装饰
 				// 与阅读模式着色都要重建；docChanged 本身会触发 CM 重建，
 				// 这里主要覆盖「撤销/外部修改」等不经编辑器的路径。
@@ -332,26 +290,66 @@ export default class ReadingDepthPlugin extends Plugin {
 
 	/**
 	 * 阅读模式 postprocessor：给命中清单的标题元素加类。
-	 * occurrence 由 PreviewOccurrenceLedger 跨 chunk 分配（Obsidian 1.15.0 实测
-	 * 标题元素没有 data-line，行号方案不可行）。顺序滚动场景完全正确；
-	 * 中途跳转到同文本标题之后时第一处可见的会错拿序号 1——滚动回顶部
-	 * 重渲染后自愈，且文件内容变化时 ledger 作废重计。
+	 * occurrence 优先走 section info 精确路径：chunk 源文本扫描 → 绝对行号 →
+	 * metadataCache 全文件序号表；无 section info（嵌入/hover）退化 chunk 内计数。
 	 */
-	private colorPreviewHeadings(el: HTMLElement, sourcePath: string): void {
+	private colorPreviewHeadings(
+		el: HTMLElement,
+		sourcePath: string,
+		section: MarkdownSectionInformation | null,
+	): void {
 		if (!this.store.data[sourcePath]) return;
 		const headings: HTMLElement[] = [];
 		for (const h of el.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) headings.push(h);
 		if (headings.length === 0) return;
-		const occurrences = this.previewLedger.assign(sourcePath, headings);
+		// 绝对行号路径：chunk 源文本扫描出的标题与 DOM 标题按顺序配对
+		// （markdown-it 输出顺序与源顺序一致）。配对数量不符时放弃精确路径。
+		let occurrenceByElement: Map<HTMLElement, number> | null = null;
+		if (section) {
+			const sectionLines = section.text.split("\n");
+			const scanned = scanAtxLines(sectionLines.length, (i) => sectionLines[i]);
+			if (scanned.length === headings.length) {
+				const table = this.occurrenceTableForFile(sourcePath);
+				if (table) {
+					occurrenceByElement = new Map();
+					for (let i = 0; i < headings.length; i++) {
+						const absoluteLine = section.lineStart + scanned[i].line;
+						occurrenceByElement.set(headings[i], table.get(absoluteLine) ?? 1);
+					}
+				}
+			}
+		}
+		if (!occurrenceByElement) occurrenceByElement = chunkLocalOccurrences(el);
 		for (const heading of headings) {
 			const text = normalizeWhitespace(heading.textContent ?? "");
 			if (text.length === 0) continue;
 			heading.classList.remove("rd-intensive", "rd-skim");
-			const occurrence = occurrences.get(heading) ?? 1;
+			const occurrence = occurrenceByElement.get(heading) ?? 1;
 			const depth = this.store.lookupDepth(sourcePath, text, occurrence);
 			if (depth === "intensive") heading.classList.add("rd-intensive");
 			else if (depth === "skim") heading.classList.add("rd-skim");
 		}
+	}
+
+	/**
+	 * 文件的「源行号 → 同文本标题序号」表，来自 metadataCache 的标题数组
+	 * （含精确位置，按文件顺序）。缓存缺失时返回 null。
+	 */
+	private occurrenceTableForFile(sourcePath: string): Map<number, number> | null {
+		const file = this.app.vault.getAbstractFileByPath(sourcePath);
+		if (!(file instanceof TFile)) return null;
+		const cache = this.app.metadataCache.getFileCache(file);
+		const headings = cache?.headings;
+		if (!headings || headings.length === 0) return null;
+		const counts = new Map<string, number>();
+		const table = new Map<number, number>();
+		for (const h of headings) {
+			const norm = normalizeHeadingKey(h.heading);
+			const n = (counts.get(norm) ?? 0) + 1;
+			counts.set(norm, n);
+			table.set(h.position.start.line, n);
+		}
+		return table;
 	}
 
 	/**
@@ -592,6 +590,8 @@ class MigrationModal extends Modal {
 			);
 			const edits: Array<{ path: string; key: string; depth: Depth | null }> = [];
 			const skippedCollisions: string[] = [];
+			// 迁移实际写入的 键→行号（最终世界口径）：救援避让与同一行判定都用它。
+			const writeKeyLines: Array<{ path: string; key: string; line: number }> = [];
 			for (const hit of apply.appliedHits) {
 				if (collidedLines.has(`${hit.path}:${hit.line}`)) {
 					skippedCollisions.push(`${hit.path} :: ${hit.key}`);
@@ -603,25 +603,28 @@ class MigrationModal extends Modal {
 			if (finalContent === undefined) continue;
 			const finalRow = scanMarkdownHeadings(finalContent).find((h) => h.line === hit.line);
 			if (!finalRow) continue;
-			edits.push({
-				path: hit.path,
-				key: this.plugin.store.canonicalKey(hit.path, finalRow.normalized, finalRow.occurrence),
-				depth: hit.depth,
-			});
+			const writeKey = this.plugin.store.canonicalKey(hit.path, finalRow.normalized, finalRow.occurrence);
+			edits.push({ path: hit.path, key: writeKey, depth: hit.depth });
+			writeKeyLines.push({ path: hit.path, key: writeKey, line: hit.line });
 		}
 
 		// 覆盖救援 + 重映射：与迁移写入同一次 mutate 原子提交，中间态不落地。
+		// 只处理改写成功的文件（finalContents 有条目）——改写失败的文件
+		// 文本世界没有变化，重映射只会把键搬到错误位置。
 		let rescueCount = 0;
 		let remapCount = 0;
 		for (const [path, preContent] of apply.freshContents) {
+			const finalContent = apply.finalContents.get(path);
+			if (finalContent === undefined) continue;
 			const existing = this.plugin.store.data[path];
 			if (!existing) continue;
-			const writes = new Map(
-				this.scan.hits
-					.filter((h) => h.path === path)
-					.map((h) => [h.key, h.line] as [string, number]),
-			);
-			const remaps = computeMigrationKeyRemaps(preContent, Object.keys(existing), writes);
+			// writes 用最终实际写入键及其行号（与 edits 同口径）：
+			// 扫描世界与最终世界在 stale 场景不同，避让必须按真实写入。
+			const writes = new Map<string, number>();
+			for (const w of writeKeyLines) {
+				if (w.path === path) writes.set(w.key, w.line);
+			}
+			const remaps = computeMigrationKeyRemaps(preContent, finalContent, Object.keys(existing), writes);
 			for (const remap of remaps) {
 				const depth = asDepth(existing[remap.oldKey]);
 				if (!depth) continue;

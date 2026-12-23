@@ -190,34 +190,35 @@ check("混合文件计数正确", (() => {
 // ── computeMigrationKeyRemaps（复验 Blocker：覆盖救援 + 跟随重映射）──
 // writes 是 Map<迁移写入键, 行号>：既有键同名但指向别处时要救援。
 const { computeMigrationKeyRemaps } = scan;
+// 新签名：(preContent, finalContent, keys, writes)——post 用真实最终世界。
+const PRE = "## x #精读\n## x";
+const POST = "## x\n## x";
 check("覆盖救援：既有 x 指向无标签行时救援为 x#2", (() => {
-	// 迁移前：`## x #精读`(行0)、`## x`(行1)。既有 x 键指行 1（skim）。
-	// 迁移写入键 x 在行 0。行 1 在迁移后世界是 x#2——救援 x→x#2。
 	const writes = new Map([["x", 0]]);
-	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["x"], writes);
+	const remaps = computeMigrationKeyRemaps(PRE, POST, ["x"], writes);
 	return remaps.length === 1 && remaps[0].oldKey === "x" && remaps[0].newKey === "x#2" && remaps[0].rescue === true;
-})(), JSON.stringify(computeMigrationKeyRemaps("## x #精读\n## x", ["x"], new Map([["x", 0]]))));
-check("同名同行不需救援（覆盖语义正确）", (() => {
-	// 既有 x 指向行 0（标签行本身，迁移前世界里它的文本是 `x #精读`？
-	// 不是——规范化后 `x #精读` 是唯一文本，`x` 在行 0 世界其实指行 1。
-	// 真正同行情景：既有键指有标签行的少见构造不模拟，用三行验证：
-	// 既有 x#2 指行 1，迁移后仍为 x#2——无 remap 无 rescue。
+})(), JSON.stringify(computeMigrationKeyRemaps(PRE, POST, ["x"], new Map([["x", 0]]))));
+check("位置不变的键不产出 remap", (() => {
 	const writes = new Map([["x", 0]]);
-	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["x#2"], writes);
+	const remaps = computeMigrationKeyRemaps(PRE, POST, ["x#2"], writes);
 	return remaps.length === 0;
 })());
 check("目标键与迁移写入冲突时让位不产出", (() => {
-	// 三行 x：行 0 有标签、行 1/2 无标签；既有 x#2 要搬到 x#3，
-	// 但若 x#3 也是迁移写入键（行 2 也有标签场景另行构造）——这里直接验证让位逻辑：
-	// 把行 1 的迁移写入也写上，writes 含 x#2（行1），既有 x#2 指向同一行→跳过。
 	const writes = new Map([["x", 0], ["x#2", 1]]);
-	const remaps = computeMigrationKeyRemaps("## x #精读\n## x #略读\n## x", ["x#2"], writes);
+	const remaps = computeMigrationKeyRemaps("## x #精读\n## x #略读\n## x", "## x\n## x\n## x", ["x#2"], writes);
 	return remaps.every((r) => r.newKey !== "x" && r.newKey !== "x#2");
 })());
 check("失效键（无对应标题）保持不动", (() => {
-	const remaps = computeMigrationKeyRemaps("## x #精读", ["zzz"], new Map([["x", 0]]));
+	const remaps = computeMigrationKeyRemaps("## x #精读", "## x", ["zzz"], new Map([["x", 0]]));
 	return remaps.length === 0;
 })());
+check("stale 场景：最终世界保留带标签行，救援按真实行表计算", (() => {
+	// 行0 标签没删掉（stale）：最终世界行0=`x #精读`、行1=`x`。
+	// 既有 x 指向行1，最终世界里行1 是 x 的第 1 次（行0文本不同）——新键是 x 而非 x#2。
+	const writes = new Map([["x", 1]]);
+	const remaps = computeMigrationKeyRemaps("## x #精读\n## x #略读", "## x #精读\n## x", ["x"], writes);
+	return remaps.length === 0 || remaps[0].newKey === "x";
+})(), JSON.stringify(computeMigrationKeyRemaps("## x #精读\n## x #略读", "## x #精读\n## x", ["x"], new Map([["x", 1]]))));
 
 // ── applyEdits 两阶段应用（复验：重映射链不被交替删写破坏）──
 check("重映射链 x#2→x#3、x#3→x#4 两阶段应用不互删", (() => {
@@ -253,6 +254,12 @@ check("keyFromOccurrence 标记：重复标题第 2 次算出现序号", (() => 
 	const hits = scanMigrationTags("## foo\n## foo #略读", "a.md");
 	return hits.length === 1 && hits[0].key === "foo#2" && hits[0].keyFromOccurrence === true;
 })());
+
+
+// ── 实体键不坍缩（终验项：decodeHtmlEntities 单遍语义）──
+check("&amp;lt; 与 &lt; 源扫描不坍缩", normalizeHeadingKey("&amp;lt;") !== normalizeHeadingKey("&lt;"));
+check("&lt; 解码为 <", normalizeHeadingKey("&lt;") === "<");
+check("&amp;lt; 停在 &lt;（不连环解码）", normalizeHeadingKey("&amp;lt;") === "&lt;");
 
 // ── diffScanAgainstData ──
 check("扫描与清单一致时 matchesExisting", (() => {

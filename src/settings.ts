@@ -40,12 +40,16 @@ export function isSafeColorValue(value: unknown): boolean {
 	if (v.length === 0 || v.length > 64) return false;
 	if (/["';<>{}\\]/.test(v)) return false;
 	if (/\/\*|\*\//.test(v)) return false;
-	// 合法形态白名单：#hex、rgb()/hsl() 等函数（括号配平）、var()、已知颜色关键字。
+	// 合法形态白名单：#hex、rgb()/hsl() 等函数（括号配平 + 分量数）、var()、已知颜色关键字。
 	if (/^#[0-9a-fA-F]{3,8}$/.test(v)) return true;
-	if (/^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\([\d\s.,%()a-zA-Z-]+\)$/i.test(v)) {
-		return balancedParens(v);
+	const fnMatch = /^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\(([\d\s.,%()a-zA-Z-]+)\)$/i.exec(v);
+	if (fnMatch) {
+		if (!balancedParens(v)) return false;
+		// 颜色函数至少需要 3 个分量——rgb(1) 这种不是颜色。
+		const components = fnMatch[2].split(/[\s,/]+/).filter((part) => part.length > 0);
+		return components.length >= 3;
 	}
-	if (/^var\(--[\w-]+(\s*,\s*[^)]+)?\)$/.test(v)) return true;
+	if (/^var\(--[\w-]+(\s*,\s*[^)]+)?\)$/.test(v)) return balancedParens(v);
 	if (CSS_COLOR_KEYWORDS.has(v.toLowerCase())) return true;
 	return false;
 }

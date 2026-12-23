@@ -226,21 +226,21 @@ export interface KeyRemap {
 
 /**
  * 既有清单键在迁移后的重映射（reviewer Blocker：迁移覆盖/错位既有手工划分）。
- * 输入：文件内容（迁移前快照）、该文件在清单中已有的键、迁移写入键及其行号。
- * 逻辑：按「迁移前世界」（带标签文本）解析既有键指向哪一行标题，
- * 再查该行在「删除全部标签后的世界」的出现序号，产出 旧键→新键 映射。
- * 与迁移写入键同名但指向别处的既有键标记 rescue——它的值会被覆盖，必须搬走；
- * 指向同一行的不算 rescue（覆盖语义本就正确）。
- * 目标键本身也是迁移写入键时不产出（让位：标签是迁移真值源）。
+ * 输入：迁移前内容快照、已有键、迁移实际写入键（最终世界算出的键）及其行号、
+ * 真实最终文件内容（改写后；stale 残留标签的行保持带标签文本）。
+ * 逻辑：按「迁移前世界」解析既有键指向哪一行，再用「真实最终世界」的行表
+ * 查该行的新序号——行号在迁移中不变（只删行尾标签），对应关系严格成立。
+ * 与迁移写入键同名但指向别处的既有键标记 rescue；目标键与迁移写入冲突时让位。
  */
 export function computeMigrationKeyRemaps(
-	content: string,
+	preContent: string,
+	finalContent: string,
 	existingKeys: readonly string[],
 	migrationWrites: ReadonlyMap<string, number>,
 ): KeyRemap[] {
-	const pre = scanMarkdownHeadings(content);
+	const pre = scanMarkdownHeadings(preContent);
 	const preNorms = new Set(pre.map((h) => h.normalized));
-	const post = scanCleanHeadings(content);
+	const post = scanMarkdownHeadings(finalContent);
 	const remaps: KeyRemap[] = [];
 	for (const oldKey of existingKeys) {
 		const { text, occurrence } = resolveEntryKey(oldKey, preNorms);
@@ -260,12 +260,11 @@ export function computeMigrationKeyRemaps(
 		const writeLine = migrationWrites.get(oldKey);
 		const isWriteKey = writeLine !== undefined;
 		if (isWriteKey && writeLine === targetLine) continue; // 指向同一行：覆盖语义正确
-		const postRow = post.find((row) => row.heading.line === targetLine);
+		const postRow = post.find((h) => h.line === targetLine);
 		if (!postRow) continue;
-		const newKey = entryKeyFor(postRow.cleanNormalized, postRow.occurrence);
+		const newKey = entryKeyFor(postRow.normalized, postRow.occurrence);
 		if (migrationWrites.has(newKey)) continue; // 让位：不覆盖迁移写入
-		if (newKey === oldKey && !isWriteKey) continue;
-		if (newKey === oldKey) continue; // rescue 但位置不变：无需动作
+		if (newKey === oldKey) continue; // 位置未变：无需动作
 		remaps.push({ oldKey, newKey, rescue: isWriteKey });
 	}
 	return remaps;
