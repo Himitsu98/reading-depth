@@ -12,10 +12,18 @@
  */
 import type { App, TFile } from "obsidian";
 import type { ScanMatch } from "./core";
-import { scanMigrationTags } from "./markdown-scan";
+import { scanCleanHeadings, scanMigrationTags } from "./markdown-scan";
 import type { MigrationTagHit } from "./markdown-scan";
 
 export const BACKUP_ROOT = "reading-depth-backup";
+
+export interface MigrationCollision {
+	path: string;
+	key: string;
+	/** 该键按出现序号语义会绑到的标题文本。 */
+	base: string;
+	occurrence: number;
+}
 
 export interface MigrationScan {
 	hits: MigrationTagHit[];
@@ -24,12 +32,16 @@ export interface MigrationScan {
 	intensiveCount: number;
 	skimCount: number;
 	matches: ScanMatch[];
+	/** 会与字面标题撞键的迁移写入（x#N 同时是 x 的第 N 次与字面标题）——合并时跳过。 */
+	collisions: MigrationCollision[];
 }
 
 /** 扫描全 vault 的迁移候选。读取失败的文件静默跳过；备份目录永不扫描。 */
 export async function scanVaultForMigration(app: App): Promise<MigrationScan> {
 	const hits: MigrationTagHit[] = [];
 	const files = new Set<string>();
+	// 扫描阶段就缓存内容：撞键检测与键重映射都要用，避免二次读取。
+	const contentsByPath = new Map<string, string>();
 	for (const file of app.vault.getMarkdownFiles()) {
 		if (file.path === BACKUP_ROOT || file.path.startsWith(`${BACKUP_ROOT}/`)) {
 			continue;
@@ -44,6 +56,7 @@ export async function scanVaultForMigration(app: App): Promise<MigrationScan> {
 		if (fileHits.length > 0) {
 			hits.push(...fileHits);
 			files.add(file.path);
+			contentsByPath.set(file.path, content);
 		}
 	}
 	let intensiveCount = 0;
@@ -54,12 +67,39 @@ export async function scanVaultForMigration(app: App): Promise<MigrationScan> {
 		else skimCount++;
 		matches.push({ path: hit.path, key: hit.key, depth: hit.depth });
 	}
+	// 撞键检测：迁移写入键 x#N 在文件中同时是「x 的第 N 次」与字面标题时，
+	// 消歧规则（出现序号优先）会让它永远绑到 x——这种条目写入即错绑，必须跳过。
+	const collisions: MigrationCollision[] = [];
+	const suffixRe = /^(.*?)#(\d+)$/;
+	for (const filePath of files) {
+		const fileHits = hits.filter((h) => h.path === filePath);
+		const content = contentsByPath.get(filePath);
+		if (typeof content !== "string") continue;
+		const literalNorms = new Set(
+			scanCleanHeadings(content).map((row) => row.cleanNormalized),
+		);
+		for (const hit of fileHits) {
+			const m = suffixRe.exec(hit.key);
+			if (!m) continue;
+			// 带后缀的迁移键一定来自出现序号 ≥2；此时若文件中还存在字面同名标题，
+			// 该键永错绑（消歧规则：出现序号优先）——判为撞键。
+			if (literalNorms.has(hit.key)) {
+				collisions.push({
+					path: hit.path,
+					key: hit.key,
+					base: m[1],
+					occurrence: parseInt(m[2], 10),
+				});
+			}
+		}
+	}
 	return {
 		hits,
 		fileCount: files.size,
 		intensiveCount,
 		skimCount,
 		matches,
+		collisions,
 	};
 }
 
@@ -88,6 +128,8 @@ export interface MigrationApplyResult {
 	removedKeys: Set<string>;
 	/** 删除成功的新鲜命中（用于合并清单；行号与键按执行时的文件状态计算）。 */
 	appliedHits: MigrationTagHit[];
+	/** 执行时各文件的新鲜内容（用于键重映射计算；仅含实际参与处理的文件）。 */
+	freshContents: Map<string, string>;
 	/** 扫描后文件被改动导致跳过的条目数。 */
 	staleSkipped: number;
 	errors: string[];
@@ -132,6 +174,7 @@ export async function removeTagsWithBackup(
 		removedTags: 0,
 		removedKeys: new Set<string>(),
 		appliedHits: [],
+		freshContents: new Map<string, string>(),
 		staleSkipped: 0,
 		errors: [],
 	};
@@ -189,6 +232,7 @@ async function applyToFile(
 		}
 	}
 	if (usable.length === 0) return;
+	result.freshContents.set(path, content);
 
 	try {
 		// 备份保留原目录结构；快照就是即将被改写的内容本身。

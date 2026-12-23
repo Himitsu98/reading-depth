@@ -8,10 +8,10 @@ import type { EditorView } from "@codemirror/view";
 import { rdDataVersionEffect, rdInvalidatePathEffect, readingDepthExtension } from "./cm-extension";
 import { DATA_FILE, DepthStore } from "./data-store";
 import type { Depth } from "./core";
-import { diffScanAgainstData, normalizeHeadingKey, normalizeWhitespace } from "./core";
-import { scanAtxLines } from "./markdown-scan";
+import { asDepth, diffScanAgainstData, normalizeHeadingKey, normalizeWhitespace } from "./core";
+import { computeMigrationKeyRemaps, scanAtxLines } from "./markdown-scan";
 import { removeTagsWithBackup, scanVaultForMigration } from "./migration";
-import type { MigrationScan } from "./migration";
+import type { MigrationApplyResult, MigrationScan } from "./migration";
 import { OutlineColorer } from "./outline";
 import type { ColorVariableHandle, ReadingDepthSettings } from "./settings";
 import {
@@ -445,6 +445,14 @@ class MigrationModal extends Modal {
 		lines.push("确认后将：① 备份被改文件到 reading-depth-backup/<时间戳>/");
 		lines.push("           ② 删除标题行尾的 #精读/#略读 标签");
 		lines.push("           ③ 把扫描结果合并进 reading-depth.json");
+		if (this.scan.collisions.length > 0) {
+			lines.push("");
+			lines.push(`⚠ ${this.scan.collisions.length} 条与字面标题撞键，将被跳过（不写入清单）：`);
+			for (const c of this.scan.collisions.slice(0, 5)) {
+				lines.push(`  ${c.path} :: ${c.key}（字面标题与「${c.base}」第 ${c.occurrence} 次无法区分）`);
+			}
+			lines.push("  如需划分这些章节，请先给重复标题改名以消除歧义。");
+		}
 		report.setText(lines.join("\n"));
 
 		if (this.diff.missingOrMismatched.length > 0) {
@@ -496,11 +504,18 @@ class MigrationModal extends Modal {
 			return lines.join("\n");
 		}
 
+		// 撞键条目跳过：写进去也会绑到错误的标题（消歧规则：出现序号优先）。
+		const collisionKeys = new Set(
+			this.scan.collisions.map((c) => `${c.path}${c.key}`),
+		);
+		const migratable = this.scan.hits.filter(
+			(hit) => !collisionKeys.has(`${hit.path}${hit.key}`),
+		);
 		// 合并用 dry-run 的命中：键由扫描时唯一确定，执行层重扫只为校验一致性。
 		// canonicalKey 保证与清单中可能存在的非规范键合流，不制造平行键。
 		// 改写失败的文件不会产出 appliedHits，其条目在删除前已写入也无妨——
 		// 删标签失败时它们是失效条目，重跑迁移会重新扫描并修正。
-		const preEdits = this.scan.hits.map((hit) => ({
+		const preEdits = migratable.map((hit) => ({
 			path: hit.path,
 			key: this.plugin.store.canonicalKey(hit.path, hit.cleanNormalized, hit.occurrence),
 			depth: hit.depth as Depth,
@@ -523,7 +538,41 @@ class MigrationModal extends Modal {
 			lines.push(`⚠ ${apply.errors.length} 个错误：`);
 			lines.push(apply.errors.slice(0, 10).join("\n"));
 		}
+
+		const remapSummary = await this.remapExistingKeys(apply);
+		if (remapSummary) lines.push(remapSummary);
 		return lines.join("\n");
+	}
+
+	/**
+	 * 键重映射（reviewer Blocker：迁移改变文本世界后，既有手工键会错位）。
+	 * 标签删除完成后，按执行时的新鲜内容把受影响的既有键改指正确标题。
+	 */
+	private async remapExistingKeys(apply: MigrationApplyResult): Promise<string | null> {
+		const remapEdits: Array<{ path: string; key: string; depth: Depth | null }> = [];
+		for (const [path, content] of apply.freshContents) {
+			const existing = this.plugin.store.data[path];
+			if (!existing) continue;
+			const writeKeys = new Set(
+				this.scan.hits.filter((h) => h.path === path).map((h) => h.key),
+			);
+			const remaps = computeMigrationKeyRemaps(content, Object.keys(existing), writeKeys);
+			for (const remap of remaps) {
+				const depth = asDepth(existing[remap.oldKey]);
+				if (!depth) continue;
+				// 目标键与迁移写入键冲突时让位：标签是迁移的真值源，
+				// 重映射绝不能覆盖它；让位的旧键成为失效条目可清理。
+				if (writeKeys.has(remap.newKey)) continue;
+				remapEdits.push({ path, key: remap.oldKey, depth: null });
+				remapEdits.push({ path, key: remap.newKey, depth });
+			}
+		}
+		if (remapEdits.length === 0) return null;
+		const remapped = await this.plugin.store.mutate(remapEdits);
+		if (!remapped.ok) {
+			return `⚠ 既有键重映射失败：${remapped.error ?? "未知错误"}（不影响迁移本体）`;
+		}
+		return `既有键重映射：${remapEdits.length / 2} 条已跟随新文本 ✓`;
 	}
 
 	onClose(): void {

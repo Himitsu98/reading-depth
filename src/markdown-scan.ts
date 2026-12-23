@@ -3,7 +3,7 @@
  * 闭合 # 序列剥离、出现次序编号、行尾 #精读/#略读 标签提取。纯逻辑，可单测。
  */
 import type { Depth } from "./core";
-import { entryKeyFor, normalizeHeadingKey } from "./core";
+import { entryKeyFor, normalizeHeadingKey, resolveEntryKey } from "./core";
 
 export interface ScannedHeading {
 	/** 0-based 行号。 */
@@ -141,25 +141,29 @@ export interface MigrationTagHit {
 
 const TRAILING_TAG = /^( {0,3}#{1,6}[ \t]+.+?)[ \t]+#(精读|略读)[ \t]*$/;
 
+export interface CleanHeadingRow {
+	heading: ScannedHeading;
+	/** 行尾标签匹配（无标签标题为 null）。 */
+	tagMatch: RegExpExecArray | null;
+	cleanText: string;
+	cleanNormalized: string;
+	/** 「删除标签后」文本世界中的出现次数。 */
+	occurrence: number;
+}
+
 /**
- * 扫描一篇笔记中行尾带 #精读/#略读 标签的 ATX 标题。
- * occurrence 按「删除标签后」的标题文本编号——与迁移完成后的渲染计数一致。
+ * 扫描全部标题的「删除标签后」形态：无标签标题原样、带标签标题去标签，
+ * occurrence 按迁移完成后的世界编号——迁移键、键重映射都以此为准。
  */
-export function scanMigrationTags(content: string, path: string): MigrationTagHit[] {
+export function scanCleanHeadings(content: string): CleanHeadingRow[] {
 	const headings = scanMarkdownHeadings(content);
-	interface Row {
-		heading: ScannedHeading;
-		tagMatch: RegExpExecArray | null;
-		cleanText: string;
-		cleanNormalized: string;
-	}
-	const rows: Row[] = headings.map((heading) => {
+	const rows = headings.map((heading) => {
 		const tagMatch = TRAILING_TAG.exec(heading.rawLine);
 		const cleanText = tagMatch
-					? stripClosingSequence(
-							tagMatch[1].replace(/^ {0,3}#{1,6}[ \t]+/, ""),
-						).trim()
-					: heading.rawText;
+			? stripClosingSequence(
+					tagMatch[1].replace(/^ {0,3}#{1,6}[ \t]+/, ""),
+				).trim()
+			: heading.rawText;
 		return {
 			heading,
 			tagMatch,
@@ -167,11 +171,18 @@ export function scanMigrationTags(content: string, path: string): MigrationTagHi
 			cleanNormalized: normalizeHeadingKey(cleanText),
 		};
 	});
-	const counted = assignOccurrences(
+	return assignOccurrences(
 		rows.map((row) => ({ ...row, key: row.cleanNormalized })),
-	);
+	).map(({ key: _key, occurrence, ...rest }) => ({ ...rest, occurrence }));
+}
+
+/**
+ * 扫描一篇笔记中行尾带 #精读/#略读 标签的 ATX 标题。
+ * occurrence 按「删除标签后」的标题文本编号——与迁移完成后的渲染计数一致。
+ */
+export function scanMigrationTags(content: string, path: string): MigrationTagHit[] {
 	const hits: MigrationTagHit[] = [];
-	for (const row of counted) {
+	for (const row of scanCleanHeadings(content)) {
 		if (!row.tagMatch) continue;
 		const depth: Depth = row.tagMatch[2] === "精读" ? "intensive" : "skim";
 		hits.push({
@@ -188,4 +199,44 @@ export function scanMigrationTags(content: string, path: string): MigrationTagHi
 		});
 	}
 	return hits;
+}
+
+/**
+ * 既有清单键在迁移后的重映射（reviewer Blocker：迁移覆盖/错位既有手工划分）。
+ * 输入：文件内容（迁移前）、该文件在清单中已有的键。
+ * 逻辑：按「迁移前世界」（带标签文本）解析既有键指向哪一行标题，
+ * 再查该行在「迁移后世界」的出现序号，产出 旧键→新键 映射；
+ * 与迁移写入键冲突的既有键让位（迁移以标签为准），无对应标题的键不动（失效条目）。
+ */
+export function computeMigrationKeyRemaps(
+	content: string,
+	existingKeys: readonly string[],
+	migrationWriteKeys: ReadonlySet<string>,
+): Array<{ oldKey: string; newKey: string }> {
+	const pre = scanMarkdownHeadings(content);
+	const preNorms = new Set(pre.map((h) => h.normalized));
+	const post = scanCleanHeadings(content);
+	const remaps: Array<{ oldKey: string; newKey: string }> = [];
+	for (const oldKey of existingKeys) {
+		if (migrationWriteKeys.has(oldKey)) continue; // 迁移写入键以标签为准，不重映射
+		const { text, occurrence } = resolveEntryKey(oldKey, preNorms);
+		// 在迁移前世界中定位该键指向的标题行。
+		let seen = 0;
+		let targetLine = -1;
+		for (const h of pre) {
+			if (h.normalized === text) {
+				seen++;
+				if (seen === occurrence) {
+					targetLine = h.line;
+					break;
+				}
+			}
+		}
+		if (targetLine < 0) continue; // 已然失效的键不动
+		const postRow = post.find((row) => row.heading.line === targetLine);
+		if (!postRow) continue;
+		const newKey = entryKeyFor(postRow.cleanNormalized, postRow.occurrence);
+		if (newKey !== oldKey) remaps.push({ oldKey, newKey });
+	}
+	return remaps;
 }

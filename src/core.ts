@@ -89,16 +89,21 @@ export function resolveEntryKey(
 	knownNorms: ReadonlySet<string>,
 ): { text: string; occurrence: number } {
 	const norm = normalizeWhitespace(key);
-	if (knownNorms.has(norm)) {
-		return { text: norm, occurrence: 1 };
-	}
 	const m = OCC_SUFFIX.exec(norm);
 	if (m) {
-		const base = m[1];
+		const base = normalizeWhitespace(m[1]);
 		const n = parseInt(m[2], 10);
-		if (base.length > 0 && n >= 2) {
-			return { text: normalizeWhitespace(base), occurrence: n };
+		// 消歧规则（reviewer Blocker：静默错绑不可接受）：
+		// 后缀基数在文件中存在时，`x#N` 永远按「x 的第 N 次出现」解析——
+		// 即使文件里恰好有标题字面叫 x#N。这保证迁移/命令写入的键
+		// 永不绑错对象；代价是「字面 x#N 标题与重复 x 共存」时字面标题
+		// 无法用键表示（迁移层检测并警告，用户需改标题避开）。
+		if (base.length > 0 && n >= 2 && knownNorms.has(base)) {
+			return { text: base, occurrence: n };
 		}
+	}
+	if (knownNorms.has(norm)) {
+		return { text: norm, occurrence: 1 };
 	}
 	return { text: norm, occurrence: 1 };
 }

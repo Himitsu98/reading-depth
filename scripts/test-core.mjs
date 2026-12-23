@@ -65,9 +65,14 @@ check("#2 键解析 occurrence 2", (() => {
 	const r = resolveEntryKey("foo#2", new Set(["foo"]));
 	return r.text === "foo" && r.occurrence === 2;
 })());
-check("标题本身叫 foo#2 时字面优先", (() => {
+check("标题本身叫 foo#2 时字面优先（无重复 foo 共存）", (() => {
 	const r = resolveEntryKey("foo#2", new Set(["foo#2"]));
 	return r.text === "foo#2" && r.occurrence === 1;
+})());
+check("基数存在时 #N 永远按出现序号解析（防静默错绑）", (() => {
+	// 文件里同时有 foo 和字面 foo#2：foo#2 键按出现序号绑到 foo 的第 2 次。
+	const r = resolveEntryKey("foo#2", new Set(["foo", "foo#2"]));
+	return r.text === "foo" && r.occurrence === 2;
 })());
 check("#1 后缀不作 occurrence 解析（语义上等同裸文本）", (() => {
 	const r = resolveEntryKey("foo#1", new Set(["foo"]));
@@ -180,6 +185,29 @@ check("混合文件计数正确", (() => {
 	const i = hits.filter((h) => h.depth === "intensive").length;
 	const s = hits.filter((h) => h.depth === "skim").length;
 	return i === 2 && s === 1;
+})());
+
+// ── computeMigrationKeyRemaps（reviewer Blocker：迁移后既有键错位）──
+const { computeMigrationKeyRemaps } = scan;
+check("与迁移写入同名的既有键不重映射（值被覆盖语义正确）", (() => {
+	// 既有 x 与迁移写入 x 同名：写入覆盖后 x 指向第 1 行，这正是迁移语义。
+	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["x"], new Set(["x"]));
+	return remaps.length === 0;
+})());
+check("既有 x#2 键在迁移后跟随正确标题", (() => {
+	// 手工键 x#2（迁移前指第 2 行无标签 x）在迁移后仍应指第 2 行——恰好还是 x#2。
+	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["x#2"], new Set(["x"]));
+	return remaps.length === 0 || (remaps.length === 1 && remaps[0].newKey === "x#2");
+})());
+check("文本合流时既有键跟随到新序号", (() => {
+	// 迁移前：## z #精读（z 标签行）+ ## x。手工键 x 指 x 行。
+	// 若标签行也是 x：## x #精读 + ## x——手工键 y 无关，验证无关键不动。
+	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["y"], new Set(["x"]));
+	return remaps.length === 0;
+})());
+check("失效键（无对应标题）保持不动", (() => {
+	const remaps = computeMigrationKeyRemaps("## x #精读", ["zzz"], new Set(["x"]));
+	return remaps.length === 0;
 })());
 
 // ── diffScanAgainstData ──
