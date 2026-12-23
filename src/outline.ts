@@ -5,7 +5,7 @@
  */
 import type { App } from "obsidian";
 import type { DepthStore } from "./data-store";
-import { normalizeWhitespace } from "./core";
+import { normalizeHeadingKey } from "./core";
 
 export class OutlineColorer {
 	private readonly observers = new Map<HTMLElement, MutationObserver>();
@@ -69,25 +69,25 @@ export class OutlineColorer {
 		const store = this.store;
 		if (!app || !store) return;
 		const path = app.workspace.getActiveFile()?.path;
-		if (!path || !store.data[path]) return;
 
 		const items = container.querySelectorAll<HTMLElement>(".tree-item-inner");
 		if (items.length === 0) return;
 		const counts = new Map<string, number>();
 		for (const inner of items) {
+			// 上色目标选 inner 的最近可着色祖先（tree-item-self 优先）。
+			// 不选 .tree-item——它是嵌套容器，染色会波及子项；
+			// 也不给 inner 直接加类——CSS 只定义了祖先两条路径。
+			const host = inner.closest<HTMLElement>(".tree-item-self");
+			if (!host) continue;
+			// 无条件先清除旧类：清单删除/损坏/切换文件后，早退会留下残留颜色。
+			host.classList.remove("rd-intensive", "rd-skim");
+			if (!path || !store.data[path]) continue;
 			const text = inner.textContent ?? "";
-			const normalized = normalizeWhitespace(text);
+			const normalized = normalizeHeadingKey(text);
 			if (normalized.length === 0) continue;
 			const occurrence = (counts.get(normalized) ?? 0) + 1;
 			counts.set(normalized, occurrence);
 			const depth = store.lookupDepth(path, normalized, occurrence);
-			// 上色目标选 inner 的最近可着色祖先（tree-item-self 优先），
-			// 找不到就直接给 inner 上色——结构差异只影响效果，不影响正确性。
-			const host =
-				inner.closest<HTMLElement>(".tree-item-self") ??
-				inner.closest<HTMLElement>(".tree-item") ??
-				inner;
-			host.classList.remove("rd-intensive", "rd-skim");
 			if (depth === "intensive") host.classList.add("rd-intensive");
 			else if (depth === "skim") host.classList.add("rd-skim");
 		}

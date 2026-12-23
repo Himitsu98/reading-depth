@@ -8,7 +8,7 @@ import type { EditorView } from "@codemirror/view";
 import { rdDataVersionEffect, rdInvalidatePathEffect, readingDepthExtension } from "./cm-extension";
 import { DATA_FILE, DepthStore } from "./data-store";
 import type { Depth } from "./core";
-import { diffScanAgainstData, entryKeyFor, normalizeWhitespace } from "./core";
+import { diffScanAgainstData, normalizeHeadingKey, normalizeWhitespace } from "./core";
 import { scanAtxLines } from "./markdown-scan";
 import { removeTagsWithBackup, scanVaultForMigration } from "./migration";
 import type { MigrationScan } from "./migration";
@@ -27,21 +27,29 @@ interface EditorWithCm extends Editor {
 }
 
 /**
- * 按 DOM 顺序索引容器内全部标题，返回每个标题元素的出现次序（同规范化文本第几次）。
- * 阅读模式的 occurrence 由此计算：与 chunk 边界、重渲染时机完全无关，幂等。
+ * 标题元素的 occurrence 解析：优先 data-line ↔ metadataCache 行号表（无状态精确值），
+ * 缺失时退化到 chunk 内计数。
  */
-function headingOccurrenceIndex(root: HTMLElement): Map<HTMLElement, number> {
-	const all: HTMLElement[] = [];
-	for (const h of root.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) all.push(h);
-	all.sort((a, b) => {
-		const pos = a.compareDocumentPosition(b);
-		if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
-		if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
-		return 0;
-	});
+function resolveOccurrence(
+	heading: HTMLElement,
+	occurrenceByLine: Map<number, number> | null,
+	fallback: Map<HTMLElement, number>,
+): number {
+	const rawLine = heading.getAttribute("data-line");
+	if (rawLine !== null) {
+		const line = parseInt(rawLine, 10);
+		if (!Number.isNaN(line) && occurrenceByLine?.has(line)) {
+			return occurrenceByLine.get(line) ?? 1;
+		}
+	}
+	return fallback.get(heading) ?? 1;
+}
+
+/** 无 data-line / 无缓存环境（嵌入块/hover 预览）的退化方案：chunk 内按 DOM 序计数。 */
+function chunkLocalOccurrences(el: HTMLElement): Map<HTMLElement, number> {
 	const occurrenceOf = new Map<HTMLElement, number>();
 	const counts = new Map<string, number>();
-	for (const h of all) {
+	for (const h of el.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) {
 		const text = normalizeWhitespace(h.textContent ?? "");
 		const n = (counts.get(text) ?? 0) + 1;
 		counts.set(text, n);
@@ -121,11 +129,18 @@ export default class ReadingDepthPlugin extends Plugin {
 				}
 				this.store.invalidateNorms(oldPath);
 				this.invalidateCmPaths();
-				void this.store.renamePath(oldPath, file.path).then((result) => {
-					if (!result.ok && result.error) {
-						this.notify(`清单路径键更新失败：${result.error}`);
-					}
-				});
+				void this.store.renamePath(oldPath, file.path).then(
+					(result) => {
+						if (!result.ok && result.error) {
+							this.notify(`清单路径键更新失败：${result.error}`);
+						}
+					},
+					(e) => {
+						// IO 层异常（exists/read/write 拒绝）也要落到用户可见的通知，
+						// 不能成为未处理的 Promise rejection。
+						this.notify(`清单路径键更新失败：${(e as Error).message}`);
+					},
+				);
 			}),
 		);
 		this.registerEvent(
@@ -135,7 +150,14 @@ export default class ReadingDepthPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.metadataCache.on("changed", (file) => {
-				if (file instanceof TFile) this.store.invalidateNorms(file.path);
+				if (!(file instanceof TFile)) return;
+				this.store.invalidateNorms(file.path);
+				// 标题文本变化会改变键解析（#N 后缀依据），正在显示的装饰
+				// 与阅读模式着色都要重建；docChanged 本身会触发 CM 重建，
+				// 这里主要覆盖「撤销/外部修改」等不经编辑器的路径。
+				this.refreshEditors();
+				this.rerenderPreviews();
+				this.outline.scanPanels();
 			}),
 		);
 
@@ -271,26 +293,49 @@ export default class ReadingDepthPlugin extends Plugin {
 
 	/**
 	 * 阅读模式 postprocessor：给命中清单的标题元素加类。
-	 * occurrence 不能依赖 chunk 间的计数状态（重渲染后残留会错位），
-	 * 因此每次都按 DOM 顺序索引同一渲染根容器内的全部标题再计算——
-	 * 幂等，与 chunk 边界和重渲染时机无关。
+	 * occurrence 优先用 data-line（源行号）跨 chunk 精确计数——
+	 * DOM-order 方案在跳到文件中段时首个 chunk 不含前面的同名标题，
+	 * occurrence 会错位且不重跑修正；行号回退/换文件即新一轮渲染，计数重置。
+	 * 无 data-line（嵌入块/hover 预览）退化为 chunk 内计数——重复标题可能错色，
+	 * 但该场景下本来就没有可靠的全局序号来源。
 	 */
 	private colorPreviewHeadings(el: HTMLElement, sourcePath: string): void {
 		if (!this.store.data[sourcePath]) return;
 		const headings: HTMLElement[] = [];
 		for (const h of el.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) headings.push(h);
 		if (headings.length === 0) return;
-		const root = (el.closest(".markdown-preview-view") ?? el) as HTMLElement;
-		const occurrenceOf = headingOccurrenceIndex(root);
+		const fallback = chunkLocalOccurrences(el);
+		const occurrenceByLine = this.occurrenceTableForFile(sourcePath);
 		for (const heading of headings) {
 			const text = normalizeWhitespace(heading.textContent ?? "");
 			if (text.length === 0) continue;
-			const occurrence = occurrenceOf.get(heading) ?? 1;
-			const depth = this.store.lookupDepth(sourcePath, text, occurrence);
 			heading.classList.remove("rd-intensive", "rd-skim");
+			const occurrence = resolveOccurrence(heading, occurrenceByLine, fallback);
+			const depth = this.store.lookupDepth(sourcePath, text, occurrence);
 			if (depth === "intensive") heading.classList.add("rd-intensive");
 			else if (depth === "skim") heading.classList.add("rd-skim");
 		}
+	}
+
+	/**
+	 * 文件的「源行号 → 同文本标题序号」表，来自 metadataCache 的标题数组
+	 * （含精确位置，按文件顺序）。缓存缺失时返回 null，调用方退化到 chunk 内计数。
+	 */
+	private occurrenceTableForFile(sourcePath: string): Map<number, number> | null {
+		const file = this.app.vault.getAbstractFileByPath(sourcePath);
+		if (!(file instanceof TFile)) return null;
+		const cache = this.app.metadataCache.getFileCache(file);
+		const headings = cache?.headings;
+		if (!headings || headings.length === 0) return null;
+		const counts = new Map<string, number>();
+		const table = new Map<number, number>();
+		for (const h of headings) {
+			const norm = normalizeHeadingKey(h.heading);
+			const n = (counts.get(norm) ?? 0) + 1;
+			counts.set(norm, n);
+			table.set(h.position.start.line, n);
+		}
+		return table;
 	}
 
 	/**
@@ -323,7 +368,9 @@ export default class ReadingDepthPlugin extends Plugin {
 			return;
 		}
 		const { target, occurrence } = located;
-		const key = entryKeyFor(target.normalized, occurrence);
+		// canonicalKey：清单里若已有该标题的键（可能是手写的非规范形式），
+		// 更新必须打回同一个键，不能制造平行键。
+		const key = this.store.canonicalKey(file.path, target.normalized, occurrence);
 		const current = this.store.lookupDepth(file.path, target.normalized, occurrence);
 		let next: Depth | null = null;
 		if (current === null) next = "intensive";
@@ -433,29 +480,48 @@ class MigrationModal extends Modal {
 	}
 
 	private async execute(): Promise<string> {
-		const apply = await removeTagsWithBackup(this.app, this.scan.hits);
 		const lines: string[] = [];
+
+		// 顺序是有意设计的（reviewer 复现的逆序灾难：先删标签后合并失败，
+		// 标签已丢、清单没写，重跑迁移也找不回候选）：
+		//  1. 先验证清单当前可写（dry-run 之后可能被人改坏）；
+		//  2. 用执行时的新鲜命中先合并进清单——键按「删除标签后」文本计算，
+		//     文件尚未改写时暂失配属预期；
+		//  3. 再删除标签，着色立即恢复。
+		// 任何一步失败都不会落入「标签没了且清单没有」的不可恢复状态。
+		const probe = await this.plugin.store.mutate([]);
+		if (!probe.ok) {
+			lines.push(`⚠ 迁移中止：${probe.error ?? "reading-depth.json 当前不可写"}`);
+			lines.push("未删除任何标签。修复清单后重新运行迁移即可。");
+			return lines.join("\n");
+		}
+
+		// 合并用 dry-run 的命中：键由扫描时唯一确定，执行层重扫只为校验一致性。
+		// canonicalKey 保证与清单中可能存在的非规范键合流，不制造平行键。
+		// 改写失败的文件不会产出 appliedHits，其条目在删除前已写入也无妨——
+		// 删标签失败时它们是失效条目，重跑迁移会重新扫描并修正。
+		const preEdits = this.scan.hits.map((hit) => ({
+			path: hit.path,
+			key: this.plugin.store.canonicalKey(hit.path, hit.cleanNormalized, hit.occurrence),
+			depth: hit.depth as Depth,
+		}));
+		const merged = await this.plugin.store.mutate(preEdits);
+		if (!merged.ok) {
+			lines.push(`⚠ 迁移中止：清单合并失败（${merged.error ?? "未知错误"}），未删除任何标签。`);
+			return lines.join("\n");
+		}
+		lines.push(merged.changed ? "清单合并：已写入 ✓" : "清单合并：内容未变化（本就一致）✓");
+
+		const apply = await removeTagsWithBackup(this.app, this.scan.hits);
 		lines.push(
 			`备份 ${apply.backedUpFiles} 个文件 → ${apply.backupDir}/\n删除标签 ${apply.removedTags} 处（改写 ${apply.modifiedFiles} 个文件）`,
 		);
+		if (apply.staleSkipped > 0) {
+			lines.push(`⚠ ${apply.staleSkipped} 条因扫描后文件被编辑而跳过（标签仍在，可重新运行迁移）`);
+		}
 		if (apply.errors.length > 0) {
 			lines.push(`⚠ ${apply.errors.length} 个错误：`);
 			lines.push(apply.errors.slice(0, 10).join("\n"));
-		}
-		// 只有成功删除标签的条目才合并进清单，避免清单指向仍有标签的标题。
-		// removedKeys 由迁移执行过程精确记录（path:line），不靠解析错误文本反推。
-		const edits = this.scan.hits
-			.filter((hit) => apply.removedKeys.has(`${hit.path}:${hit.line}`))
-			.map((hit) => ({ path: hit.path, key: hit.key, depth: hit.depth as Depth }));
-		if (edits.length > 0) {
-			const merged = await this.plugin.store.mutate(edits);
-			if (!merged.ok) {
-				lines.push(`⚠ 清单合并失败：${merged.error ?? "未知错误"}`);
-			} else if (merged.changed) {
-				lines.push("清单合并：已写入");
-			} else {
-				lines.push("清单合并：内容未变化（本就一致）");
-			}
 		}
 		return lines.join("\n");
 	}

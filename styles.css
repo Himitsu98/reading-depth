@@ -43,13 +43,11 @@
 	color: var(--rd-skim) !important;
 }
 
-/* 大纲视图。 */
-.tree-item.rd-intensive .tree-item-inner,
+/* 大纲视图：类只加在 .tree-item-self 上（.tree-item 是嵌套容器，染色会波及子项）。 */
 .tree-item-self.rd-intensive .tree-item-inner {
 	color: var(--rd-intensive) !important;
 }
 
-.tree-item.rd-skim .tree-item-inner,
 .tree-item-self.rd-skim .tree-item-inner {
 	color: var(--rd-skim) !important;
 }

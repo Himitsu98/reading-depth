@@ -2,11 +2,20 @@
  * 迁移：扫描全 vault 标题行尾的 #精读/#略读 标签，生成清单条目；
  * 确认后备份原文件、删除标签、把条目合并进 reading-depth.json。
  * 备份目录在 vault 根目录 reading-depth-backup/<时间戳>/ 下，保留原路径结构。
+ *
+ * 关键正确性约束（reviewer 复现后修复）：
+ *  - 备份与改写必须读同一份内容（单次读取），否则备份不是被改前的真身；
+ *  - removedKeys 只在 vault.modify 成功后记录，改写失败的条目绝不进清单；
+ *  - 扫描（dry-run）与执行之间文件可能被编辑：执行时对每个文件重新扫描，
+ *    新鲜命中与 dry-run 命中不一致的条目跳过并报告；
+ *  - 扫描必须排除备份目录自身，否则二次迁移会改写旧备份。
  */
 import type { App, TFile } from "obsidian";
 import type { ScanMatch } from "./core";
 import { scanMigrationTags } from "./markdown-scan";
 import type { MigrationTagHit } from "./markdown-scan";
+
+export const BACKUP_ROOT = "reading-depth-backup";
 
 export interface MigrationScan {
 	hits: MigrationTagHit[];
@@ -17,11 +26,14 @@ export interface MigrationScan {
 	matches: ScanMatch[];
 }
 
-/** 扫描全 vault 的迁移候选。读取失败（非 markdown 等）的文件静默跳过。 */
+/** 扫描全 vault 的迁移候选。读取失败的文件静默跳过；备份目录永不扫描。 */
 export async function scanVaultForMigration(app: App): Promise<MigrationScan> {
 	const hits: MigrationTagHit[] = [];
 	const files = new Set<string>();
 	for (const file of app.vault.getMarkdownFiles()) {
+		if (file.path === BACKUP_ROOT || file.path.startsWith(`${BACKUP_ROOT}/`)) {
+			continue;
+		}
 		let content: string;
 		try {
 			content = await app.vault.read(file);
@@ -74,6 +86,10 @@ export interface MigrationApplyResult {
 	removedTags: number;
 	/** 标签成功删除的行：`${path}:${line}`，供清单合并精确过滤。 */
 	removedKeys: Set<string>;
+	/** 删除成功的新鲜命中（用于合并清单；行号与键按执行时的文件状态计算）。 */
+	appliedHits: MigrationTagHit[];
+	/** 扫描后文件被改动导致跳过的条目数。 */
+	staleSkipped: number;
 	errors: string[];
 }
 
@@ -89,10 +105,17 @@ async function ensureDir(adapter: AdapterWithIO, path: string): Promise<void> {
 	}
 }
 
+/** 两个命中是否指向同一条迁移条目（行号 + 深度 + 键）。 */
+function sameHit(a: MigrationTagHit, b: MigrationTagHit): boolean {
+	return a.line === b.line && a.depth === b.depth && a.key === b.key && a.rawLine === b.rawLine;
+}
+
 /**
  * 执行迁移的文件侧操作：备份 → 逐文件删除标签行尾。
- * 返回错误列表而不是抛出——部分文件失败时其余文件继续，
- * 调用方（命令）负责把错误提示给用户；清单合并由 main.ts 在成功后执行。
+ * 每个文件只读一次：备份的快照与改写的底本是同一份内容，
+ * 不存在「备份 A 版本、写入 B 版本」的窗口。
+ * 返回错误列表而不是抛出——部分文件失败时其余文件继续；
+ * 清单合并由 main.ts 用 appliedHits 执行。
  */
 export async function removeTagsWithBackup(
 	app: App,
@@ -101,13 +124,15 @@ export async function removeTagsWithBackup(
 	// SAFETY: 与 data-store 相同，adapter 的 exists/read/write/mkdir 是
 	// 官方文档化 API；mkdir 用于创建备份目录。
 	const adapter = app.vault.adapter as unknown as AdapterWithIO;
-	const backupDir = `reading-depth-backup/${timestamp()}`;
+	const backupDir = `${BACKUP_ROOT}/${timestamp()}`;
 	const result: MigrationApplyResult = {
 		backupDir,
 		backedUpFiles: 0,
 		modifiedFiles: 0,
 		removedTags: 0,
 		removedKeys: new Set<string>(),
+		appliedHits: [],
+		staleSkipped: 0,
 		errors: [],
 	};
 
@@ -118,52 +143,87 @@ export async function removeTagsWithBackup(
 	}
 
 	for (const [path, fileHits] of byPath) {
-		const file = app.vault.getAbstractFileByPath(path);
-		if (!file) {
-			result.errors.push(`${path}：文件不存在，跳过`);
-			continue;
-		}
-		try {
-			// 备份保留原目录结构，直接落地对应文件夹。
-			const backupPath = `${backupDir}/${path}`;
-			const parent = backupPath.slice(0, backupPath.lastIndexOf("/"));
-			await ensureDir(adapter, parent);
-			const original = await adapter.read(path);
-			await adapter.write(backupPath, original);
-			result.backedUpFiles++;
-		} catch (e) {
-			result.errors.push(`${path}：备份失败（${(e as Error).message}），该文件跳过不改`);
-			continue;
-		}
-
-		try {
-			const content = await app.vault.read(file as TFile);
-			const lines = content.split("\n");
-			let dirty = false;
-			for (const hit of fileHits) {
-				const current = lines[hit.line];
-				if (current === undefined) {
-					result.errors.push(`${path}:${hit.line + 1} 行号越界，未处理`);
-					continue;
-				}
-				if (current !== hit.rawLine) {
-					result.errors.push(
-						`${path}:${hit.line + 1} 内容与扫描时不一致（文件已被修改？），该标签未删除`,
-					);
-					continue;
-				}
-				lines[hit.line] = hit.lineWithoutTag;
-				dirty = true;
-				result.removedTags++;
-				result.removedKeys.add(`${path}:${hit.line}`);
-			}
-			if (dirty) {
-				await app.vault.modify(file as TFile, lines.join("\n"));
-				result.modifiedFiles++;
-			}
-		} catch (e) {
-			result.errors.push(`${path}：改写失败（${(e as Error).message}）`);
-		}
+		await applyToFile(app, adapter, backupDir, path, fileHits, result);
 	}
 	return result;
+}
+
+/** 处理单个文件：读取一次 → 重扫校验 → 备份 → 删除标签。错误只入 result，不抛出。 */
+async function applyToFile(
+	app: App,
+	adapter: AdapterWithIO,
+	backupDir: string,
+	path: string,
+	fileHits: MigrationTagHit[],
+	result: MigrationApplyResult,
+): Promise<void> {
+	const file = app.vault.getAbstractFileByPath(path);
+	if (!file) {
+		result.errors.push(`${path}：文件不存在，跳过`);
+		return;
+	}
+
+	// 单次读取：备份与改写共用同一份内容快照。
+	let content: string;
+	try {
+		content = await app.vault.read(file as TFile);
+	} catch (e) {
+		result.errors.push(`${path}：读取失败（${(e as Error).message}），跳过`);
+		return;
+	}
+
+	// dry-run 之后文件可能被编辑过：重新扫描，逐条比对。
+	// 新鲜命中缺/变的条目跳过（不删标签也不进清单）；
+	// 一致条目的行号、键、occurrence 以新鲜扫描为准。
+	const freshHits = scanMigrationTags(content, path);
+	const usable: MigrationTagHit[] = [];
+	for (const stale of fileHits) {
+		const fresh = freshHits.find((h) => sameHit(h, stale));
+		if (fresh) {
+			usable.push(fresh);
+		} else {
+			result.staleSkipped++;
+			result.errors.push(
+				`${path}:${stale.line + 1} 扫描后内容已变化，该条跳过（可重新运行迁移）`,
+			);
+		}
+	}
+	if (usable.length === 0) return;
+
+	try {
+		// 备份保留原目录结构；快照就是即将被改写的内容本身。
+		const backupPath = `${backupDir}/${path}`;
+		const parent = backupPath.slice(0, backupPath.lastIndexOf("/"));
+		await ensureDir(adapter, parent);
+		await adapter.write(backupPath, content);
+		result.backedUpFiles++;
+	} catch (e) {
+		result.errors.push(`${path}：备份失败（${(e as Error).message}），该文件跳过不改`);
+		return;
+	}
+
+	try {
+		const lines = content.split("\n");
+		const pending: MigrationTagHit[] = [];
+		for (const fresh of usable) {
+			if (lines[fresh.line] !== fresh.rawLine) {
+				// 单次读取的内容不应再变化；防御性保留校验，失败只影响该行。
+				result.errors.push(`${path}:${fresh.line + 1} 行内容异常，该标签未删除`);
+				continue;
+			}
+			lines[fresh.line] = fresh.lineWithoutTag;
+			pending.push(fresh);
+		}
+		if (pending.length === 0) return;
+		await app.vault.modify(file as TFile, lines.join("\n"));
+		result.modifiedFiles++;
+		// 只有 modify 成功后才记账——改写失败的条目绝不进入清单合并。
+		for (const fresh of pending) {
+			result.removedTags++;
+			result.removedKeys.add(`${path}:${fresh.line}`);
+			result.appliedHits.push(fresh);
+		}
+	} catch (e) {
+		result.errors.push(`${path}：改写失败（${(e as Error).message}）`);
+	}
 }

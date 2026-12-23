@@ -26,7 +26,7 @@ const core = await import(pathToFileURL(join(buildDir, "core.mjs")).href);
 const scan = await import(pathToFileURL(join(buildDir, "markdown-scan.mjs")).href);
 
 const {
-	normalizeWhitespace, resolveEntryKey, entryKeyFor, parseDepthFile,
+	normalizeWhitespace, normalizeHeadingKey, stripInlineMarkdown, resolveEntryKey, entryKeyFor, parseDepthFile,
 	serializeDepthData, applyEdits, remapPath, diffScanAgainstData,
 } = core;
 const { scanMarkdownHeadings, scanMigrationTags } = scan;
@@ -42,6 +42,19 @@ check("连续空白压缩为单空格", normalizeWhitespace("a  b\t c") === "a b
 check("首尾空白去除", normalizeWhitespace("  x  ") === "x");
 // JS 的 \s 匹配 U+3000 全角空格——规范化将其一并压缩，这是实现契约。
 check("全角空格按 \s 语义压缩为半角单空格", normalizeWhitespace("a　b") === "a b");
+
+// ── stripInlineMarkdown（reviewer Blocker：跨模式键一致性）──
+check("粗体剥除", stripInlineMarkdown("**A**") === "A");
+check("斜体剥除", stripInlineMarkdown("*A*") === "A");
+check("粗斜体嵌套剥除", stripInlineMarkdown("***A***") === "A");
+check("下划线粗体剥除", stripInlineMarkdown("__A__") === "A");
+check("行内代码剥除", stripInlineMarkdown("`x = 1`") === "x = 1");
+check("链接保留文字", stripInlineMarkdown("[文字](http://x)") === "文字");
+check("高亮剥除", stripInlineMarkdown("==H==") === "H");
+check("删除线剥除", stripInlineMarkdown("~~S~~") === "S");
+check("嵌套粗斜混合", stripInlineMarkdown("**A *B* C**") === "A B C");
+check("普通文本不受影响", stripInlineMarkdown("2.1. 常见的蛋白质氨基酸") === "2.1. 常见的蛋白质氨基酸");
+check("normalizeHeadingKey 合并管线", normalizeHeadingKey("  **A**  B ") === "A B");
 
 // ── entryKeyFor / resolveEntryKey（v2：重复标题第 N 次用 #N 后缀）──
 check("首次出现无后缀", entryKeyFor("foo", 1) === "foo");
@@ -66,9 +79,19 @@ check("合法文件解析", parseDepthFile('{"a.md":{"t":"intensive"}}').error =
 check("语法错误落入 error 而不抛出", typeof parseDepthFile("{oops").error === "string");
 check("根不是对象时报错", parseDepthFile('["x"]').error !== null);
 check("文件值不是对象时报错", parseDepthFile('{"a.md":3}').error !== null);
-check("非法深度值条目被丢弃而非整份报错", (() => {
+check("非法深度值原样保留且记入 invalidDepthKeys", (() => {
 	const p = parseDepthFile('{"a.md":{"x":"deep","y":"skim"}}');
-	return p.error === null && Object.keys(p.data["a.md"]).length === 1;
+	return p.error === null &&
+		Object.keys(p.data["a.md"]).length === 2 &&
+		p.data["a.md"]["x"] === "deep" &&
+		p.invalidDepthKeys.length === 1;
+})());
+check("__proto__ 键不被对象原型吞掉", (() => {
+	const p = parseDepthFile('{"a.md":{"__proto__":"skim","x":"intensive"}}');
+	if (p.error) return false;
+	// 序列化往返后键必须还在（普通对象赋值会被原型链吞掉）。
+	const roundtrip = serializeDepthData(p.data);
+	return roundtrip.includes("__proto__") && roundtrip.includes('"x"');
 })());
 
 // ── serialize/applyEdits（v2：读-改-写合并，不覆盖外部条目）──
@@ -99,6 +122,15 @@ check("文件夹重命名整棵子树平移", (() => {
 	return !!out["dir2/a.md"] && !!out["dir2/sub/b.md"];
 })());
 check("无命中返回原对象", remapPath({ "a.md": {} }, "zzz.md", "q.md")["a.md"] !== undefined);
+check("rename 目标冲突时合并且移入优先", (() => {
+	// z.md → a.md：a.md 原有的 external 键必须保留，同键冲突时 z.md 的优先。
+	const out = remapPath(
+		{ "a.md": { external: "skim", shared: "skim" }, "z.md": { old: "intensive", shared: "intensive" } },
+		"z.md", "a.md",
+	);
+	const a = out["a.md"];
+	return a && a.external === "skim" && a.old === "intensive" && a.shared === "intensive" && !out["z.md"];
+})());
 
 // ── scanMarkdownHeadings ──
 check("基本 ATX 扫描", scanMarkdownHeadings("# A\n## B").length === 2);
@@ -110,6 +142,12 @@ check("行尾无空格井号串不剥离", scanMarkdownHeadings("# C#sharp")[0].
 check("frontmatter 中的 # 行跳过", scanMarkdownHeadings("---\ntags: x\n# not heading\n---\n# real")[0].rawText === "real");
 check("代码围栏中的 # 行跳过", scanMarkdownHeadings("```\n# not heading\n```\n# real").length === 1);
 check("更长围栏闭合也识别", scanMarkdownHeadings("````\n# skip\n````\n# real").length === 1);
+check("行内 markdown 标题扫描后文本已剥除", scanMarkdownHeadings("## **A**")[0].normalized === "A");
+check("粗体重复标题 occurrence 按剥后文本编", (() => {
+	const hs = scanMarkdownHeadings("## **A**\n## A");
+	return hs[0].occurrence === 1 && hs[1].occurrence === 2;
+})());
+check("CRLF 内容标题正常扫描", scanMarkdownHeadings("# A\r\n## B\r")[1].rawText === "B");
 check("重复标题 occurrence 递增", (() => {
 	const hs = scanMarkdownHeadings("# x\n# x\n# x");
 	return hs[1].occurrence === 2 && hs[2].occurrence === 3;

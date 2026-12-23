@@ -3,12 +3,19 @@
  * 单一权威是 vault 根目录的 reading-depth.json；本模块内存中的
  * data 只是它的解析快照，所有写入都先重读磁盘再合并，避免覆盖
  * 外部（Muse/Obsidian Sync）刚写入的划分。
+ *
+ * 并发模型：所有 IO（事件触发的 reload 与插件写入）都经过同一条
+ * 串行队列；快照提交带单调修订号，晚到的旧读取不能覆盖新快照。
  */
 import type { App, HeadingCache, TFile } from "obsidian";
 import type { Depth, DepthData } from "./core";
 import {
 	applyEdits,
-	normalizeWhitespace,
+	asDepth,
+	cloneDepthData,
+	emptyRecord,
+	entryKeyFor,
+	normalizeHeadingKey,
 	parseDepthFile,
 	remapPath,
 	resolveEntryKey,
@@ -27,11 +34,14 @@ interface AdapterWithIO {
 export type FileLookup = Map<string, Map<number, Depth>>;
 
 function buildLookup(
-	entries: Record<string, Depth>,
+	entries: Record<string, unknown>,
 	norms: ReadonlySet<string>,
 ): FileLookup {
 	const lookup: FileLookup = new Map();
-	for (const [key, depth] of Object.entries(entries)) {
+	for (const [key, rawDepth] of Object.entries(entries)) {
+		// 非法深度值（外部手写笔误）保留在数据中但不参与渲染。
+		const depth = asDepth(rawDepth);
+		if (!depth) continue;
 		const { text, occurrence } = resolveEntryKey(key, norms);
 		if (!lookup.has(text)) lookup.set(text, new Map());
 		lookup.get(text)?.set(occurrence, depth);
@@ -42,7 +52,7 @@ function buildLookup(
 export interface InvalidEntry {
 	path: string;
 	key: string;
-	depth: Depth;
+	depth: unknown;
 	reason: "missing-file" | "missing-heading";
 }
 
@@ -62,14 +72,19 @@ export class DepthStore {
 	data: DepthData = {};
 	/** 磁盘文件 JSON 损坏时的错误信息；null 表示最近一次读取正常或文件不存在。 */
 	loadError: string | null = null;
+	/** 深度值非法的条目（path :: key），设置页提示用户修复。 */
+	invalidDepthKeys: string[] = [];
 	/** 文件当前是否存在。 */
 	existsOnDisk = false;
 	/** 每次内存快照变化（含出错）都 +1，供渲染层比对脏标记。 */
 	version = 0;
 
 	private readonly listeners = new Set<() => void>();
-	/** 写入串行化队列：任何时刻最多一个在途写事务。 */
-	private writeChain: Promise<unknown> = Promise.resolve();
+	/** IO 串行化队列：reload 与写事务共用，任何时刻最多一个在途 IO。 */
+	private ioChain: Promise<unknown> = Promise.resolve();
+	/** 单调修订号：快照提交只能前进，晚到的旧 IO 结果不能覆盖新状态。 */
+	private revision = 0;
+	private committedRevision = 0;
 	/** 路径 → 该文件标题规范化文本集合（metadataCache 驱动，按需失效）。 */
 	private readonly normCache = new Map<string, Set<string>>();
 	/** 路径 → 该文件条目的查找索引（随 data 快照重建）。 */
@@ -94,50 +109,90 @@ export class DepthStore {
 		for (const listener of this.listeners) listener();
 	}
 
-	/** 从磁盘重读并更新内存快照；内容无变化时不打扰渲染层。 */
-	async reload(): Promise<void> {
+	private enqueueIO<T>(task: () => Promise<T>): Promise<T> {
+		const run = this.ioChain.then(task, task);
+		this.ioChain = run.catch(() => undefined);
+		return run;
+	}
+
+	/**
+	 * 单调提交快照：rev 是 IO 启动时的修订号，若期间已有更新的提交，
+	 * 本次读取结果直接作废——晚到的旧数据永远不能覆盖新快照。
+	 */
+	private commitSnapshot(
+		rev: number,
+		snapshot: {
+			data: DepthData;
+			loadError: string | null;
+			invalidDepthKeys: string[];
+			existsOnDisk: boolean;
+		},
+	): boolean {
+		if (rev < this.committedRevision) return false;
+		const changed =
+			serializeDepthData(snapshot.data) !== serializeDepthData(this.data) ||
+			snapshot.loadError !== this.loadError ||
+			snapshot.existsOnDisk !== this.existsOnDisk ||
+			snapshot.invalidDepthKeys.join("\n") !== this.invalidDepthKeys.join("\n");
+		this.committedRevision = rev;
+		if (!changed) return false;
+		this.data = snapshot.data;
+		this.loadError = snapshot.loadError;
+		this.invalidDepthKeys = snapshot.invalidDepthKeys;
+		this.existsOnDisk = snapshot.existsOnDisk;
+		this.version++;
+		this.rebuildLookupCache();
+		this.notify();
+		return true;
+	}
+
+	/** 读取磁盘当前内容（不存在返回 null）；IO 错误向上抛。 */
+	private async readRaw(): Promise<string | null> {
 		const adapter = this.adapter();
-		let raw: string | null = null;
-		try {
-			if (await adapter.exists(DATA_FILE)) {
-				raw = await adapter.read(DATA_FILE);
-			}
-		} catch (e) {
-			this.loadError = `读取失败：${(e as Error).message}`;
-			this.existsOnDisk = false;
-			this.data = {};
-			this.version++;
-			this.rebuildLookupCache();
-			this.notify();
-			return;
-		}
-		const previouslyErrored = this.loadError !== null;
-		const previousExists = this.existsOnDisk;
+		if (!(await adapter.exists(DATA_FILE))) return null;
+		return adapter.read(DATA_FILE);
+	}
+
+	private snapshotFromRaw(raw: string | null): {
+		data: DepthData;
+		loadError: string | null;
+		invalidDepthKeys: string[];
+		existsOnDisk: boolean;
+	} {
 		if (raw === null) {
-			const empty = Object.keys(this.data).length === 0;
-			this.existsOnDisk = false;
-			this.loadError = null;
-			if (!empty || previouslyErrored || previousExists) {
-				this.data = {};
-				this.version++;
-				this.rebuildLookupCache();
-				this.notify();
-			}
-			return;
+			return { data: {}, loadError: null, invalidDepthKeys: [], existsOnDisk: false };
 		}
 		const parsed = parseDepthFile(raw);
-		const changed =
-			serializeDepthData(parsed.data) !== serializeDepthData(this.data) ||
-			parsed.error !== this.loadError ||
-			!this.existsOnDisk;
-		this.existsOnDisk = true;
-		this.data = parsed.data;
-		this.loadError = parsed.error;
-		if (changed) {
-			this.version++;
-			this.rebuildLookupCache();
-			this.notify();
-		}
+		return {
+			data: parsed.data,
+			loadError: parsed.error,
+			invalidDepthKeys: parsed.invalidDepthKeys,
+			existsOnDisk: true,
+		};
+	}
+
+	/** 从磁盘重读并更新内存快照；与写事务共用串行队列。 */
+	reload(): Promise<void> {
+		return this.enqueueIO(async () => {
+			const rev = ++this.revision;
+			let raw: string | null = null;
+			let ioError: string | null = null;
+			try {
+				raw = await this.readRaw();
+			} catch (e) {
+				ioError = `读取失败：${(e as Error).message}`;
+			}
+			if (ioError) {
+				this.commitSnapshot(rev, {
+					data: {},
+					loadError: ioError,
+					invalidDepthKeys: [],
+					existsOnDisk: false,
+				});
+				return;
+			}
+			this.commitSnapshot(rev, this.snapshotFromRaw(raw));
+		});
 	}
 
 	private rebuildLookupCache(): void {
@@ -145,7 +200,7 @@ export class DepthStore {
 		this.lookupCacheVersion = this.version;
 	}
 
-	/** 文件内标题的规范化文本集合；file 不存在或无法读取时为空集合。 */
+	/** 文件内标题的规范化文本集合（行内 Markdown 已剥离）；file 不存在或无法读取时为空集合。 */
 	normsForPath(path: string): ReadonlySet<string> {
 		const cached = this.normCache.get(path);
 		if (cached) return cached;
@@ -154,7 +209,7 @@ export class DepthStore {
 		if (file) {
 			const cache = this.app.metadataCache.getFileCache(file as TFile);
 			for (const h of cache?.headings ?? []) {
-				norms.add(normalizeWhitespace(h.heading));
+				norms.add(normalizeHeadingKey(h.heading));
 			}
 		}
 		this.normCache.set(path, norms);
@@ -186,9 +241,30 @@ export class DepthStore {
 	lookupDepth(path: string, text: string, occurrence: number): Depth | null {
 		const lookup = this.lookupForPath(path);
 		if (!lookup) return null;
-		const byOccurrence = lookup.get(normalizeWhitespace(text));
+		const byOccurrence = lookup.get(normalizeHeadingKey(text));
 		if (!byOccurrence) return null;
 		return byOccurrence.get(occurrence) ?? null;
+	}
+
+	/**
+	 * 该文件中与 heading 文本 + occurrence 对应的**实际存储键**。
+	 * 清单里可能躺着非规范形式的键（如手写 `a  b`），写入编辑时必须
+	 * 打回同一个键——否则更新会新增一个平行键而旧键静默失效。
+	 * 找不到时返回规范形式（新条目）。
+	 */
+	canonicalKey(path: string, normalizedText: string, occurrence: number): string {
+		const entries = this.data[path];
+		const norm = normalizeHeadingKey(normalizedText);
+		if (entries) {
+			const norms = this.normsForPath(path);
+			for (const key of Object.keys(entries)) {
+				const resolved = resolveEntryKey(key, norms);
+				if (resolved.text === norm && resolved.occurrence === occurrence) {
+					return key;
+				}
+			}
+		}
+		return entryKeyFor(norm, occurrence);
 	}
 
 	/**
@@ -196,17 +272,14 @@ export class DepthStore {
 	 *  1. 重读磁盘最新内容并解析；
 	 *  2. JSON 损坏 → 拒绝写入（绝不用空清单覆盖原文件）；
 	 *  3. 应用 edits；结果与磁盘一致时不写盘；
-	 *  4. 写盘后 reload 刷新内存快照。
+	 *  4. 写盘后直接以最新内容提交快照。
 	 */
 	mutate(
 		edits: ReadonlyArray<{ path: string; key: string; depth: Depth | null }>,
 	): Promise<MutateResult> {
-		return this.enqueueWrite(async () => {
-			const adapter = this.adapter();
-			let raw: string | null = null;
-			if (await adapter.exists(DATA_FILE)) {
-				raw = await adapter.read(DATA_FILE);
-			}
+		return this.enqueueIO(async () => {
+			const rev = ++this.revision;
+			const raw = await this.readRaw();
 			let base: DepthData = {};
 			if (raw !== null) {
 				const parsed = parseDepthFile(raw);
@@ -217,28 +290,30 @@ export class DepthStore {
 						error: `reading-depth.json 已损坏（${parsed.error}），已拒绝写入以免覆盖原始内容。请先手工修复或删除该文件。`,
 					};
 				}
-				base = parsed.data;
+				base = cloneDepthData(parsed.data);
+			} else {
+				base = emptyRecord<Record<string, unknown>>();
 			}
 			applyEdits(base, edits);
 			const serialized = serializeDepthData(base);
 			if (raw !== null && serialized === raw) {
-				await this.reload();
+				this.commitSnapshot(rev, this.snapshotFromRaw(raw));
 				return { ok: true, changed: false };
 			}
-			await adapter.write(DATA_FILE, serialized);
-			await this.reload();
+			await this.adapter().write(DATA_FILE, serialized);
+			this.commitSnapshot(rev, this.snapshotFromRaw(serialized));
 			return { ok: true, changed: true };
 		});
 	}
 
 	/** 文件/文件夹重命名：同步更新清单中的路径键。 */
 	renamePath(oldPath: string, newPath: string): Promise<MutateResult> {
-		return this.enqueueWrite(async () => {
-			const adapter = this.adapter();
-			if (!(await adapter.exists(DATA_FILE))) {
+		return this.enqueueIO(async () => {
+			const rev = ++this.revision;
+			const raw = await this.readRaw();
+			if (raw === null) {
 				return { ok: true, changed: false };
 			}
-			const raw = await adapter.read(DATA_FILE);
 			const parsed = parseDepthFile(raw);
 			if (parsed.error) {
 				// 损坏文件不碰：用户修复后条目仍在旧路径，成为失效条目可清理。
@@ -248,23 +323,17 @@ export class DepthStore {
 			if (remapped === parsed.data) {
 				return { ok: true, changed: false };
 			}
-			await adapter.write(DATA_FILE, serializeDepthData(remapped));
-			// 内存快照里的旧键也要失效，reload 前渲染层可能还在读。
+			const serialized = serializeDepthData(remapped);
+			await this.adapter().write(DATA_FILE, serialized);
 			this.normCache.delete(oldPath);
-			await this.reload();
+			this.commitSnapshot(rev, this.snapshotFromRaw(serialized));
 			return { ok: true, changed: true };
 		});
 	}
 
-	private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
-		const run = this.writeChain.then(task, task);
-		this.writeChain = run.catch(() => undefined);
-		return run;
-	}
-
 	/**
 	 * 失效条目：JSON 里有记录，但文件不存在，或文件内找不到对应标题。
-	 * 依赖 metadataCache；缓存未就绪的文件按「文件缺失」之外不误判——
+	 * 依赖 metadataCache；缓存未就绪的文件不判死刑——
 	 * 只有确定扫不到标题才算 missing-heading。
 	 */
 	collectInvalidEntries(): InvalidEntry[] {
@@ -278,12 +347,12 @@ export class DepthStore {
 				continue;
 			}
 			const cache = this.app.metadataCache.getFileCache(file as TFile);
-			if (!cache) continue; // 缓存未就绪：不判死刑，下次打开设置页再看。
+			if (!cache) continue; // 缓存未就绪：下次打开设置页再看。
 			const headings = (cache.headings ?? []) as HeadingCache[];
-			const norms = new Set(headings.map((h) => normalizeWhitespace(h.heading)));
+			const norms = new Set(headings.map((h) => normalizeHeadingKey(h.heading)));
 			const maxOccurrence = new Map<string, number>();
 			for (const h of headings) {
-				const norm = normalizeWhitespace(h.heading);
+				const norm = normalizeHeadingKey(h.heading);
 				maxOccurrence.set(norm, (maxOccurrence.get(norm) ?? 0) + 1);
 			}
 			for (const [key, depth] of Object.entries(entries)) {

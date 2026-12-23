@@ -3,7 +3,7 @@
  * 闭合 # 序列剥离、出现次序编号、行尾 #精读/#略读 标签提取。纯逻辑，可单测。
  */
 import type { Depth } from "./core";
-import { entryKeyFor, normalizeWhitespace } from "./core";
+import { entryKeyFor, normalizeHeadingKey } from "./core";
 
 export interface ScannedHeading {
 	/** 0-based 行号。 */
@@ -56,7 +56,8 @@ export function scanAtxLines(
 	let fenceLen = 0;
 
 	for (let i = 0; i < lineCount; i++) {
-		const line = lineText(i);
+		// 去掉行尾 \r：vault/编辑器层通常已换行规范化，防御手工构造的 CRLF 内容。
+		const line = lineText(i).replace(/\r+$/, "");
 		if (!frontmatterDone) {
 			if (i === 0 && FM_OPEN.test(line)) {
 				inFrontmatter = true;
@@ -93,7 +94,7 @@ export function scanAtxLines(
 			line: i,
 			level: m[1].length,
 			rawText,
-			normalized: normalizeWhitespace(rawText),
+			normalized: normalizeHeadingKey(rawText),
 			rawLine: line,
 		});
 	}
@@ -155,15 +156,15 @@ export function scanMigrationTags(content: string, path: string): MigrationTagHi
 	const rows: Row[] = headings.map((heading) => {
 		const tagMatch = TRAILING_TAG.exec(heading.rawLine);
 		const cleanText = tagMatch
-			? stripClosingSequence(
-					tagMatch[1].replace(/^ {0,3}#{1,6}[ \t]+/, ""),
-				).trim()
-			: heading.rawText;
+					? stripClosingSequence(
+							tagMatch[1].replace(/^ {0,3}#{1,6}[ \t]+/, ""),
+						).trim()
+					: heading.rawText;
 		return {
 			heading,
 			tagMatch,
 			cleanText,
-			cleanNormalized: normalizeWhitespace(cleanText),
+			cleanNormalized: normalizeHeadingKey(cleanText),
 		};
 	});
 	const counted = assignOccurrences(

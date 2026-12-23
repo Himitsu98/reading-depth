@@ -30,13 +30,22 @@ export const DEFAULT_SETTINGS: ReadingDepthSettings = {
 
 /**
  * 保守的颜色值校验：hex、rgb()/hsl()、var(--x)、颜色关键字。
- * 拒绝引号/分号/尖括号/花括号，防止 CSS 注入逃出变量值上下文。
+ * 拒绝引号/分号/尖括号/花括号/反斜杠与注释符，防止 CSS 注入逃出变量值上下文——
+ * `/*` 会把注入样式后面的声明吞进注释，`not-a-color` 这类垃圾值也会进文件，
+ * 两者都拦下。非字符串输入（损坏的 data.json）直接拒绝。
  */
-export function isSafeColorValue(value: string): boolean {
+export function isSafeColorValue(value: unknown): boolean {
+	if (typeof value !== "string") return false;
 	const v = value.trim();
 	if (v.length === 0 || v.length > 64) return false;
 	if (/["';<>{}\\]/.test(v)) return false;
-	return true;
+	if (/\/\*|\*\//.test(v)) return false;
+	// 合法形态白名单：#hex、rgb()/hsl() 等函数、var()、CSS 标识符。
+	if (/^#[0-9a-fA-F]{3,8}$/.test(v)) return true;
+	if (/^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\([\d\s.,%()a-zA-Z-]+\)$/i.test(v)) return true;
+	if (/^var\(--[\w-]+(\s*,\s*[^)]+)?\)$/.test(v)) return true;
+	if (/^[a-zA-Z]+$/.test(v)) return true;
+	return false;
 }
 
 export interface ColorVariableHandle {
@@ -170,6 +179,15 @@ export class ReadingDepthSettingTab extends PluginSettingTab {
 
 		containerEl.createEl("h3", { text: "数据文件" });
 		this.dataStatusEl = containerEl.createDiv();
+		const invalidDepth = this.plugin.store.invalidDepthKeys;
+		if (invalidDepth.length > 0) {
+			const warn = containerEl.createDiv({ cls: "rd-settings-error" });
+			warn.setText(
+				`以下条目的深度值不是 intensive/skim（渲染中被忽略，修复拼写后自动生效）：\n` +
+					invalidDepth.slice(0, 10).join("\n") +
+					(invalidDepth.length > 10 ? `\n…… 共 ${invalidDepth.length} 条` : ""),
+			);
+		}
 		containerEl.createEl("h3", { text: "失效条目" });
 		this.invalidListEl = containerEl.createDiv();
 		const cleanupRow = new Setting(containerEl)

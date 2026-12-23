@@ -5,14 +5,72 @@
 
 export type Depth = "intensive" | "skim";
 
-/** 笔记路径 → (标题键 → 深度)。标题键为规范化文本，重复标题第 N 次出现带 `#N` 后缀。 */
-export type DepthData = Record<string, Record<string, Depth>>;
+/**
+ * 笔记路径 → (标题键 → 深度)。标题键为规范化文本，重复标题第 N 次出现带 `#N` 后缀。
+ * 值类型是 unknown 而不是 Depth：外部手写的非法深度值原样保留在内存与写回中，
+ * 不被静默丢弃（丢失等于插件替用户删数据）；读取/渲染边界用 asDepth 校验。
+ */
+export type DepthData = Record<string, Record<string, unknown>>;
 
 export const DEPTH_CYCLE: (Depth | null)[] = [null, "intensive", "skim"];
 
 /** 规范化标题文本：压缩所有连续空白为单个空格并去首尾空白。 */
 export function normalizeWhitespace(s: string): string {
 	return s.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * 剥离行内 Markdown 标记，逼近阅读模式 DOM 的 textContent——
+ * 编辑模式/切换命令拿到的是原始源码文本，阅读模式拿到的是渲染后文本，
+ * 两边必须收敛到同一个键，否则 `## **A**` 这类标题跨模式匹配不上。
+ * 只覆盖常见强调/链接/代码/高亮/删除线；HTML 标签等极端输入按原样保留。
+ */
+export function stripInlineMarkdown(s: string): string {
+	let out = s;
+	for (let pass = 0; pass < 4; pass++) {
+		const prev = out;
+		out = out
+			// 图片与链接：![alt](url) → alt；[text](url) → text
+			.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+			.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+			// 引用式链接：[text][ref] → text
+			.replace(/\[([^\]]*)\]\[[^\]]*\]/g, "$1")
+			// 行内代码（任意长度反引号串）
+			.replace(/`+([^`]*?)`+/g, "$1")
+			// 强调：最内层先剥，循环处理嵌套
+			.replace(/\*\*\*([^*]+)\*\*\*/g, "$1")
+			.replace(/\*\*([^*]+)\*\*/g, "$1")
+			.replace(/\*([^*]+)\*/g, "$1")
+			.replace(/___([^_]+)___/g, "$1")
+			.replace(/__([^_]+)__/g, "$1")
+			.replace(/(?<![\w])_([^_]+)_(?![\w])/g, "$1")
+			// 高亮与删除线
+			.replace(/==([^=]+)==/g, "$1")
+			.replace(/~~([^~]+)~~/g, "$1");
+		if (out === prev) break;
+	}
+	return out;
+}
+
+/** 规范化 + 剥行内标记的完整键管线：所有匹配/写入路径共用这一个函数。 */
+export function normalizeHeadingKey(s: string): string {
+	return normalizeWhitespace(stripInlineMarkdown(s));
+}
+
+/**  null-原型对象：清单键可以是任意用户文本（含 __proto__），普通对象字面量会被吞。 */
+export function emptyRecord<V>(): Record<string, V> {
+	return Object.create(null) as Record<string, V>;
+}
+
+/** 深拷贝 DepthData 为 null-原型容器。 */
+export function cloneDepthData(data: DepthData): DepthData {
+	const out: DepthData = emptyRecord<Record<string, Depth>>();
+	for (const [path, entries] of Object.entries(data)) {
+		const copy = emptyRecord<unknown>();
+		for (const [key, depth] of Object.entries(entries)) copy[key] = depth;
+		out[path] = copy;
+	}
+	return out;
 }
 
 const OCC_SUFFIX = /^(.*?)(?:#(\d+))$/;
@@ -57,10 +115,12 @@ export function asDepth(v: unknown): Depth | null {
 }
 
 export interface ParsedDepthFile {
-	/** 结构合法、深度值合法的条目（非法深度值的条目被丢弃）。 */
+	/** 解析出的条目；非法深度值按 intensive 占位保留（键不丢），渲染层忽略。 */
 	data: DepthData;
 	/** JSON 语法错误或根结构错误信息；null 表示解析成功。 */
 	error: string | null;
+	/** 深度值非法的条目清单（path :: key），设置页用于提示用户修复。 */
+	invalidDepthKeys: string[];
 }
 
 /** 宽容解析 reading-depth.json：任何异常都落入 error，绝不抛出。 */
@@ -69,29 +129,31 @@ export function parseDepthFile(raw: string): ParsedDepthFile {
 	try {
 		parsed = JSON.parse(raw);
 	} catch (e) {
-		return { data: {}, error: `JSON 语法错误：${(e as Error).message}` };
+		return { data: {}, error: `JSON 语法错误：${(e as Error).message}`, invalidDepthKeys: [] };
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-		return { data: {}, error: "根节点必须是对象：笔记路径 → 标题清单" };
+		return { data: {}, error: "根节点必须是对象：笔记路径 → 标题清单", invalidDepthKeys: [] };
 	}
-	const data: DepthData = {};
+	const data: DepthData = emptyRecord<Record<string, Depth>>();
+	const invalidDepthKeys: string[] = [];
 	for (const [path, entries] of Object.entries(parsed as Record<string, unknown>)) {
 		if (typeof entries !== "object" || entries === null || Array.isArray(entries)) {
 			return {
 				data: {},
 				error: `「${path}」的值必须是对象：标题文本 → intensive/skim`,
+				invalidDepthKeys: [],
 			};
 		}
-		const cleanEntries: Record<string, Depth> = {};
+		const cleanEntries = emptyRecord<unknown>();
 		for (const [key, depth] of Object.entries(entries as Record<string, unknown>)) {
-			const d = asDepth(depth);
-			// 非法深度值静默丢弃而不是整份报错——外部手写清单一处笔误
-			// 不应让全部划分失效。
-			if (d) cleanEntries[key] = d;
+			// 非法深度值原样保留：渲染层忽略它（asDepth 为 null），
+			// 但键与原值不丢，用户修复拼写后划分自动恢复。
+			cleanEntries[key] = depth;
+			if (!asDepth(depth)) invalidDepthKeys.push(`${path} :: ${key}`);
 		}
 		data[path] = cleanEntries;
 	}
-	return { data, error: null };
+	return { data, error: null, invalidDepthKeys };
 }
 
 /** 序列化为稳定格式：键排序、两空格缩进、末尾换行，减少同步冲突噪音。 */
@@ -106,7 +168,7 @@ export function serializeDepthData(data: DepthData): string {
 	const sorted: DepthData = {};
 	for (const path of Object.keys(data).sort(compareStrings)) {
 		const entries = data[path];
-		const sortedEntries: Record<string, Depth> = {};
+		const sortedEntries = emptyRecord<unknown>();
 		for (const key of Object.keys(entries).sort(compareStrings)) {
 			sortedEntries[key] = entries[key];
 		}
@@ -142,24 +204,33 @@ export function applyEdits(
  * 路径重命名（文件或文件夹）：返回重映射后的新对象。
  *  - 精确命中 oldPath 的键改为 newPath；
  *  - oldPath 是文件夹时（键以 `oldPath/` 开头），整棵子树平移。
- * 目标键已存在时旧键让位（新位置的条目代表文件的最新归属）。
+ * 目标键冲突时**合并而不是覆盖**：不动的条目与移入的条目都保留，
+ * 同一标题键冲突时移入的（文件最新归属）优先。两遍扫描保证与输入键序无关。
  */
 export function remapPath(data: DepthData, oldPath: string, newPath: string): DepthData {
 	const prefix = `${oldPath}/`;
-	const out: DepthData = {};
-	let hit = false;
+	const isMoved = (path: string): boolean => path === oldPath || path.startsWith(prefix);
+	if (!Object.keys(data).some(isMoved)) return data;
+
+	const movedTargets = new Map<string, string>();
+	for (const path of Object.keys(data)) {
+		if (path === oldPath) movedTargets.set(path, newPath);
+		else if (path.startsWith(prefix)) movedTargets.set(path, newPath + path.slice(oldPath.length));
+	}
+
+	const out: DepthData = emptyRecord<Record<string, unknown>>();
+	// 第一遍：未移动的原样保留。
 	for (const [path, entries] of Object.entries(data)) {
-		if (path === oldPath) {
-			out[newPath] = entries;
-			hit = true;
-		} else if (path.startsWith(prefix)) {
-			out[newPath + path.slice(oldPath.length)] = entries;
-			hit = true;
-		} else {
-			out[path] = entries;
+		if (!movedTargets.has(path)) out[path] = entries;
+	}
+	// 第二遍：移入的合并到目标，同键覆盖（文件最新归属优先），但绝不丢不动的键。
+	for (const [path, target] of movedTargets) {
+		if (!out[target]) out[target] = emptyRecord<unknown>();
+		for (const [key, depth] of Object.entries(data[path])) {
+			out[target][key] = depth;
 		}
 	}
-	return hit ? out : data;
+	return out;
 }
 
 export interface ScanMatch {
@@ -173,12 +244,12 @@ export interface MigrationDiff {
 	scanned: number;
 	scannedIntensive: number;
 	scannedSkim: number;
-	/** 扫描与现有 JSON 完全一致（逐键逐值）。 */
+	/** 扫描到的条目在现有 JSON 中均已包含且深度一致（不排斥 JSON 有额外条目）。 */
 	matchesExisting: boolean;
 	/** 扫描到但 JSON 缺失或深度不一致的条目。 */
 	missingOrMismatched: Array<{ path: string; key: string; scanned: Depth; existing: Depth | null }>;
 	/** JSON 里有但扫描没覆盖到的条目（可能是失效条目或手写条目）。 */
-	extraInJson: Array<{ path: string; key: string; existing: Depth }>;
+	extraInJson: Array<{ path: string; key: string; existing: unknown }>;
 	/** JSON 损坏时的错误信息（此时现有内容视为空）。 */
 	parseError: string | null;
 }
@@ -195,8 +266,10 @@ export function diffScanAgainstData(
 		current = parsed.data;
 		parseError = parsed.error;
 	}
+	// JSON 序列化拼键：路径与标题都含用户文本，空格拼接会产生跨键歧义。
+	const pairKey = (path: string, key: string): string => JSON.stringify([path, key]);
 	const scannedKeys = new Map<string, Depth>();
-	for (const m of scan) scannedKeys.set(`${m.path}${m.key}`, m.depth);
+	for (const m of scan) scannedKeys.set(pairKey(m.path, m.key), m.depth);
 
 	const missingOrMismatched: MigrationDiff["missingOrMismatched"] = [];
 	for (const m of scan) {
@@ -209,7 +282,7 @@ export function diffScanAgainstData(
 	const extraInJson: MigrationDiff["extraInJson"] = [];
 	for (const [path, entries] of Object.entries(current)) {
 		for (const [key, depth] of Object.entries(entries)) {
-			if (!scannedKeys.has(`${path}${key}`)) {
+			if (!scannedKeys.has(pairKey(path, key))) {
 				extraInJson.push({ path, key, existing: depth });
 			}
 		}
