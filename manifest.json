@@ -1,0 +1,9 @@
+{
+  "id": "reading-depth",
+  "name": "Reading Depth",
+  "version": "0.1.0",
+  "minAppVersion": "1.4.0",
+  "description": "按章节区分精读/略读：标题彩色或弱化，支持循环切换与 #精读/#略读 标签迁移。",
+  "author": "",
+  "isDesktopOnly": false
+}

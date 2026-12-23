@@ -1,0 +1,100 @@
+/* Reading Depth: 标题上色。颜色经由 body 上注入的 CSS 变量生效，
+   浅/深主题分别取值（见 src/settings.ts 注入的 <style>）。 */
+
+/* 阅读模式：整行（含行内元素）统一颜色，压过主题的标题着色。 */
+.markdown-rendered h1.rd-intensive,
+.markdown-rendered h2.rd-intensive,
+.markdown-rendered h3.rd-intensive,
+.markdown-rendered h4.rd-intensive,
+.markdown-rendered h5.rd-intensive,
+.markdown-rendered h6.rd-intensive,
+.markdown-rendered h1.rd-intensive *,
+.markdown-rendered h2.rd-intensive *,
+.markdown-rendered h3.rd-intensive *,
+.markdown-rendered h4.rd-intensive *,
+.markdown-rendered h5.rd-intensive *,
+.markdown-rendered h6.rd-intensive * {
+	color: var(--rd-intensive) !important;
+}
+
+.markdown-rendered h1.rd-skim,
+.markdown-rendered h2.rd-skim,
+.markdown-rendered h3.rd-skim,
+.markdown-rendered h4.rd-skim,
+.markdown-rendered h5.rd-skim,
+.markdown-rendered h6.rd-skim,
+.markdown-rendered h1.rd-skim *,
+.markdown-rendered h2.rd-skim *,
+.markdown-rendered h3.rd-skim *,
+.markdown-rendered h4.rd-skim *,
+.markdown-rendered h5.rd-skim *,
+.markdown-rendered h6.rd-skim * {
+	color: var(--rd-skim) !important;
+}
+
+/* 编辑模式（Live Preview）：行级 decoration，覆盖 cm-header-* 的 span 颜色。 */
+.cm-line.rd-intensive,
+.cm-line.rd-intensive span[class*="cm-header"] {
+	color: var(--rd-intensive) !important;
+}
+
+.cm-line.rd-skim,
+.cm-line.rd-skim span[class*="cm-header"] {
+	color: var(--rd-skim) !important;
+}
+
+/* 大纲视图。 */
+.tree-item.rd-intensive .tree-item-inner,
+.tree-item-self.rd-intensive .tree-item-inner {
+	color: var(--rd-intensive) !important;
+}
+
+.tree-item.rd-skim .tree-item-inner,
+.tree-item-self.rd-skim .tree-item-inner {
+	color: var(--rd-skim) !important;
+}
+
+/* 设置页。 */
+.rd-settings-error {
+	color: var(--text-error);
+	background: rgba(255, 0, 0, 0.08);
+	border: 1px solid var(--text-error);
+	border-radius: 6px;
+	padding: 8px 10px;
+	margin: 8px 0;
+	white-space: pre-wrap;
+}
+
+.rd-invalid-entry {
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+	padding: 2px 0;
+	word-break: break-all;
+}
+
+.rd-color-preview {
+	display: inline-block;
+	width: 14px;
+	height: 14px;
+	border-radius: 3px;
+	border: 1px solid var(--background-modifier-border);
+	vertical-align: -2px;
+	margin-left: 6px;
+}
+
+.rd-migration-report {
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+	white-space: pre-wrap;
+	max-height: 300px;
+	overflow-y: auto;
+	padding: 8px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+}
+
+.rd-confirm-buttons {
+	display: flex;
+	gap: 8px;
+	margin-top: 12px;
+}

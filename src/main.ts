@@ -1,0 +1,466 @@
+/**
+ * reading-depth 插件入口：数据文件接线、三处渲染上色
+ * （阅读模式/编辑模式 Live Preview/大纲）、切换命令、迁移命令、设置页。
+ */
+import type { Editor } from "obsidian";
+import { MarkdownView, Modal, Notice, Plugin, TFile } from "obsidian";
+import type { EditorView } from "@codemirror/view";
+import { rdDataVersionEffect, rdInvalidatePathEffect, readingDepthExtension } from "./cm-extension";
+import { DATA_FILE, DepthStore } from "./data-store";
+import type { Depth } from "./core";
+import { diffScanAgainstData, entryKeyFor, normalizeWhitespace } from "./core";
+import { scanAtxLines } from "./markdown-scan";
+import { removeTagsWithBackup, scanVaultForMigration } from "./migration";
+import type { MigrationScan } from "./migration";
+import { OutlineColorer } from "./outline";
+import type { ColorVariableHandle, ReadingDepthSettings } from "./settings";
+import {
+	DEFAULT_SETTINGS,
+	installColorVariables,
+	ReadingDepthSettingTab,
+} from "./settings";
+
+const DEPTH_LABEL: Record<Depth, string> = { intensive: "精读", skim: "略读" };
+
+interface EditorWithCm extends Editor {
+	cm?: EditorView;
+}
+
+/**
+ * 按 DOM 顺序索引容器内全部标题，返回每个标题元素的出现次序（同规范化文本第几次）。
+ * 阅读模式的 occurrence 由此计算：与 chunk 边界、重渲染时机完全无关，幂等。
+ */
+function headingOccurrenceIndex(root: HTMLElement): Map<HTMLElement, number> {
+	const all: HTMLElement[] = [];
+	for (const h of root.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) all.push(h);
+	all.sort((a, b) => {
+		const pos = a.compareDocumentPosition(b);
+		if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+		if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+		return 0;
+	});
+	const occurrenceOf = new Map<HTMLElement, number>();
+	const counts = new Map<string, number>();
+	for (const h of all) {
+		const text = normalizeWhitespace(h.textContent ?? "");
+		const n = (counts.get(text) ?? 0) + 1;
+		counts.set(text, n);
+		occurrenceOf.set(h, n);
+	}
+	return occurrenceOf;
+}
+
+/**
+ * 定位「光标所在章节」的标题：全文扫描后取光标行之前（含）的最后一个 ATX 标题，
+ * occurrence 按全文计数（光标后面可能还有同文本标题）。
+ */
+function locateSectionHeading(
+	content: string,
+	cursorLine: number,
+): { target: ReturnType<typeof scanAtxLines>[number]; occurrence: number } | null {
+	const lines = content.split("\n");
+	const all = scanAtxLines(lines.length, (i) => lines[i]);
+	let target: (typeof all)[number] | null = null;
+	for (const h of all) {
+		if (h.line > cursorLine) break;
+		target = h;
+	}
+	if (!target) return null;
+	let occurrence = 0;
+	for (const h of all) {
+		if (h.normalized === target.normalized) occurrence++;
+		if (h === target) break;
+	}
+	return { target, occurrence: Math.max(occurrence, 1) };
+}
+
+
+export default class ReadingDepthPlugin extends Plugin {
+	settings: ReadingDepthSettings = { ...DEFAULT_SETTINGS };
+	readonly store = new DepthStore(this.app);
+	private readonly outline = new OutlineColorer();
+	private colorVariables: ColorVariableHandle | null = null;
+	private reloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+	notify(message: string): void {
+		new Notice(message);
+	}
+
+	async onload(): Promise<void> {
+		await this.loadSettings();
+		this.colorVariables = installColorVariables(() => this.settings);
+
+		await this.store.reload();
+		this.store.onChange(() => this.refreshAll());
+
+		this.registerEditorExtension(
+			readingDepthExtension({
+				lookupDepth: (path, text, occurrence) => this.store.lookupDepth(path, text, occurrence),
+				pathForView: (view) => this.pathForView(view),
+			}),
+		);
+
+		this.registerMarkdownPostProcessor((el, ctx) => this.colorPreviewHeadings(el, ctx.sourcePath));
+
+		this.registerEvent(
+			this.app.vault.on("modify", (file) => {
+				if (file.path === DATA_FILE) this.scheduleReload();
+				else if (file instanceof TFile) this.store.invalidateNorms(file.path);
+			}),
+		);
+		this.registerEvent(
+			this.app.vault.on("delete", (file) => {
+				if (file.path === DATA_FILE) this.scheduleReload();
+			}),
+		);
+		this.registerEvent(
+			this.app.vault.on("rename", (file, oldPath) => {
+				if (file.path === DATA_FILE || oldPath === DATA_FILE) {
+					this.scheduleReload();
+					return;
+				}
+				this.store.invalidateNorms(oldPath);
+				this.invalidateCmPaths();
+				void this.store.renamePath(oldPath, file.path).then((result) => {
+					if (!result.ok && result.error) {
+						this.notify(`清单路径键更新失败：${result.error}`);
+					}
+				});
+			}),
+		);
+		this.registerEvent(
+			this.app.vault.on("create", (file) => {
+				if (file.path === DATA_FILE) this.scheduleReload();
+			}),
+		);
+		this.registerEvent(
+			this.app.metadataCache.on("changed", (file) => {
+				if (file instanceof TFile) this.store.invalidateNorms(file.path);
+			}),
+		);
+
+		this.registerEvent(
+			this.app.workspace.on("active-leaf-change", () => {
+				this.outline.scanPanels();
+				this.invalidateCmPaths();
+			}),
+		);
+		this.registerEvent(
+			this.app.workspace.on("layout-change", () => {
+				this.outline.scanPanels();
+				this.invalidateCmPaths();
+			}),
+		);
+		this.registerEvent(
+			this.app.workspace.on("file-open", () => {
+				this.outline.scanPanels();
+				this.invalidateCmPaths();
+			}),
+		);
+
+		this.addCommand({
+			id: "toggle-reading-depth",
+			name: "切换当前标题阅读深度",
+			checkCallback: (checking) => {
+				const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+				if (!view) return false;
+				if (!checking) void this.toggleCurrentHeading(view);
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "migrate-heading-tags",
+			name: "迁移 #精读/#略读 标签到清单",
+			callback: () => void this.runMigration(),
+		});
+
+		this.addSettingTab(new ReadingDepthSettingTab(this.app, this));
+
+		this.app.workspace.onLayoutReady(() => {
+			this.outline.attach(this.app, this.store);
+			this.refreshAll();
+		});
+	}
+
+	onunload(): void {
+		this.colorVariables?.dispose();
+		this.outline.detach();
+		if (this.reloadTimer !== null) clearTimeout(this.reloadTimer);
+	}
+
+	async loadSettings(): Promise<void> {
+		this.settings = {
+			...DEFAULT_SETTINGS,
+			...((await this.loadData()) as Partial<ReadingDepthSettings> | null),
+		};
+	}
+
+	async saveSettings(): Promise<void> {
+		await this.saveData(this.settings);
+		this.colorVariables?.refresh();
+	}
+
+	/** 数据文件写入很快，防抖合并同步造成的连续 modify 事件。 */
+	private scheduleReload(): void {
+		if (this.reloadTimer !== null) clearTimeout(this.reloadTimer);
+		this.reloadTimer = setTimeout(() => {
+			this.reloadTimer = null;
+			void this.store.reload();
+		}, 300);
+	}
+
+	/** 数据快照变化后的三处渲染刷新。 */
+	private refreshAll(): void {
+		this.refreshEditors();
+		this.rerenderPreviews();
+		this.outline.scanPanels();
+	}
+
+	private iterateMarkdownViews(fn: (view: MarkdownView) => void): void {
+		for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+			const view = leaf.view as MarkdownView;
+			if (view) fn(view);
+		}
+	}
+
+	/** CM 装饰重建：数据版本 effect 驱动。 */
+	private refreshEditors(): void {
+		this.iterateMarkdownViews((view) => {
+			const cm = (view.editor as EditorWithCm | undefined)?.cm;
+			cm?.dispatch({ effects: rdDataVersionEffect.of(this.store.version) });
+		});
+	}
+
+	/** 切换笔记/重命名后让 CM 重新解析自己对应的文件路径。 */
+	private invalidateCmPaths(): void {
+		this.iterateMarkdownViews((view) => {
+			const cm = (view.editor as EditorWithCm | undefined)?.cm;
+			cm?.dispatch({ effects: rdInvalidatePathEffect.of(null) });
+		});
+	}
+
+	/**
+	 * EditorView → 文件路径。不缓存：文件重命名后 view.file.path 变化，
+	 * 缓存会给重命名后的笔记继续用旧路径查清单；叶数量级很小，每次重建装饰
+	 * 时遍历一遍的成本可忽略（重建本身是全文档扫描）。
+	 */
+	private pathForView(cm: EditorView): string | null {
+		let found: string | null = null;
+		this.iterateMarkdownViews((view) => {
+			if (found) return;
+			if ((view.editor as EditorWithCm | undefined)?.cm === cm && view.file) {
+				found = view.file.path;
+			}
+		});
+		return found;
+	}
+
+	/** 阅读模式重渲染：优先官方 rerender()（Obsidian 1.9+），退化到 legacy renderer.rerender。 */
+	private rerenderPreviews(): void {
+		this.iterateMarkdownViews((view) => {
+			// SAFETY: MarkdownPreviewView 类型声明滞后于实现——rerender() 官方方法
+			// 与 legacy renderer.rerender 都在运行时使用多年；两者都缺失时静默跳过。
+			const preview = view.previewMode as unknown as {
+				rerender?: (force?: boolean) => void;
+				renderer?: { rerender?: (force?: boolean) => void };
+			};
+			if (typeof preview?.rerender === "function") preview.rerender(true);
+			else if (typeof preview?.renderer?.rerender === "function") preview.renderer.rerender(true);
+		});
+	}
+
+	/**
+	 * 阅读模式 postprocessor：给命中清单的标题元素加类。
+	 * occurrence 不能依赖 chunk 间的计数状态（重渲染后残留会错位），
+	 * 因此每次都按 DOM 顺序索引同一渲染根容器内的全部标题再计算——
+	 * 幂等，与 chunk 边界和重渲染时机无关。
+	 */
+	private colorPreviewHeadings(el: HTMLElement, sourcePath: string): void {
+		if (!this.store.data[sourcePath]) return;
+		const headings: HTMLElement[] = [];
+		for (const h of el.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) headings.push(h);
+		if (headings.length === 0) return;
+		const root = (el.closest(".markdown-preview-view") ?? el) as HTMLElement;
+		const occurrenceOf = headingOccurrenceIndex(root);
+		for (const heading of headings) {
+			const text = normalizeWhitespace(heading.textContent ?? "");
+			if (text.length === 0) continue;
+			const occurrence = occurrenceOf.get(heading) ?? 1;
+			const depth = this.store.lookupDepth(sourcePath, text, occurrence);
+			heading.classList.remove("rd-intensive", "rd-skim");
+			if (depth === "intensive") heading.classList.add("rd-intensive");
+			else if (depth === "skim") heading.classList.add("rd-skim");
+		}
+	}
+
+	/**
+	 * 切换命令：光标所在行向前找最近的 ATX 标题（所在章节语义），
+	 * 按 无 → 精读 → 略读 → 无 循环写回清单。阅读模式下没有光标，
+	 * 退回文件第一个标题仍然不符合直觉——阅读模式提示去编辑模式执行。
+	 */
+	private async toggleCurrentHeading(view: MarkdownView): Promise<void> {
+		const file = view.file;
+		if (!file) {
+			this.notify("当前没有打开的笔记。");
+			return;
+		}
+		if (this.store.loadError) {
+			this.notify("reading-depth.json 已损坏，已拒绝写入。请先手工修复。");
+			return;
+		}
+		if (view.getMode() === "preview") {
+			this.notify("请在编辑模式（光标在某个章节内）执行切换命令。");
+			return;
+		}
+		const editor = view.editor;
+		if (!editor || typeof editor.getValue !== "function") {
+			this.notify("编辑器不可用，无法定位当前标题。");
+			return;
+		}
+		const located = locateSectionHeading(editor.getValue(), editor.getCursor().line);
+		if (!located) {
+			this.notify("光标之前没有标题，无法确定章节。");
+			return;
+		}
+		const { target, occurrence } = located;
+		const key = entryKeyFor(target.normalized, occurrence);
+		const current = this.store.lookupDepth(file.path, target.normalized, occurrence);
+		let next: Depth | null = null;
+		if (current === null) next = "intensive";
+		else if (current === "intensive") next = "skim";
+		const result = await this.store.mutate([{ path: file.path, key, depth: next }]);
+		if (!result.ok) {
+			this.notify(result.error ?? "写入失败。");
+			return;
+		}
+		const label = next === null ? "无" : DEPTH_LABEL[next];
+		this.notify(`「${target.rawText}」→ ${label}`);
+	}
+
+	/** 迁移命令入口：先扫描，再用确认弹窗展示 dry-run 报告。 */
+	private async runMigration(): Promise<void> {
+		const scan = await scanVaultForMigration(this.app);
+		if (scan.hits.length === 0) {
+			this.notify("没有找到标题行尾带 #精读/#略读 标签的笔记。");
+			return;
+		}
+		// SAFETY: 与 data-store 一致，adapter 的 exists/read 是官方文档化 API。
+		const adapter = this.app.vault.adapter as unknown as {
+			exists(path: string): Promise<boolean>;
+			read(path: string): Promise<string>;
+		};
+		const currentRaw = (await adapter.exists(DATA_FILE)) ? await adapter.read(DATA_FILE) : null;
+		const diff = diffScanAgainstData(scan.matches, currentRaw);
+		new MigrationModal(this.app, this, scan, diff).open();
+	}
+}
+
+/**
+ * 迁移确认弹窗：展示 dry-run 报告（计数、与现有清单的对比、差异明细），
+ * 确认后执行「备份 → 删除标签 → 合并进清单」。执行结果原地展示，不自动关窗。
+ */
+class MigrationModal extends Modal {
+	private running = false;
+
+	constructor(
+		app: import("obsidian").App,
+		private readonly plugin: ReadingDepthPlugin,
+		private readonly scan: MigrationScan,
+		private readonly diff: ReturnType<typeof diffScanAgainstData>,
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.createEl("h3", { text: "迁移 #精读/#略读 标签" });
+
+		const report = contentEl.createDiv({ cls: "rd-migration-report" });
+		const lines: string[] = [];
+		lines.push(
+			`扫描结果：${this.scan.fileCount} 个文件，精读 ${this.scan.intensiveCount} 节，略读 ${this.scan.skimCount} 节（共 ${this.scan.hits.length} 条）`,
+		);
+		if (this.diff.parseError) {
+			lines.push(`⚠ 现有 reading-depth.json 损坏：${this.diff.parseError}`);
+			lines.push("  迁移不会写入清单，请先修复或删除该文件。");
+		} else {
+			lines.push(
+				this.diff.matchesExisting
+					? "与现有清单对比：扫描结果已全部包含 ✓"
+					: `与现有清单对比：${this.diff.missingOrMismatched.length} 条缺失或不一致，将合并写入`,
+			);
+			if (this.diff.extraInJson.length > 0) {
+				lines.push(`  清单中另有 ${this.diff.extraInJson.length} 条无对应标签的条目（保留不动）`);
+			}
+		}
+		lines.push("");
+		lines.push("确认后将：① 备份被改文件到 reading-depth-backup/<时间戳>/");
+		lines.push("           ② 删除标题行尾的 #精读/#略读 标签");
+		lines.push("           ③ 把扫描结果合并进 reading-depth.json");
+		report.setText(lines.join("\n"));
+
+		if (this.diff.missingOrMismatched.length > 0) {
+			const detail = contentEl.createDiv({ cls: "rd-migration-report" });
+			detail.setText(
+				this.diff.missingOrMismatched
+					.slice(0, 20)
+					.map((m) => `${m.path} :: ${m.key}（扫描=${m.scanned}，现有=${m.existing ?? "无"}）`)
+					.join("\n") +
+					(this.diff.missingOrMismatched.length > 20
+						? `\n…… 共 ${this.diff.missingOrMismatched.length} 条`
+						: ""),
+			);
+		}
+
+		const row = contentEl.createDiv({ cls: "rd-confirm-buttons" });
+		const confirm = row.createEl("button", { text: "确认迁移", cls: "mod-warning" });
+		const cancel = row.createEl("button", { text: "取消" });
+		if (this.diff.parseError) {
+			confirm.disabled = true;
+		}
+		cancel.addEventListener("click", () => this.close());
+		confirm.addEventListener("click", () => {
+			if (this.running) return;
+			this.running = true;
+			confirm.disabled = true;
+			confirm.setText("迁移中…");
+			void this.execute().then((summary) => {
+				confirm.setText("已完成");
+				contentEl.createDiv({ cls: "rd-migration-report" }).setText(summary);
+			});
+		});
+	}
+
+	private async execute(): Promise<string> {
+		const apply = await removeTagsWithBackup(this.app, this.scan.hits);
+		const lines: string[] = [];
+		lines.push(
+			`备份 ${apply.backedUpFiles} 个文件 → ${apply.backupDir}/\n删除标签 ${apply.removedTags} 处（改写 ${apply.modifiedFiles} 个文件）`,
+		);
+		if (apply.errors.length > 0) {
+			lines.push(`⚠ ${apply.errors.length} 个错误：`);
+			lines.push(apply.errors.slice(0, 10).join("\n"));
+		}
+		// 只有成功删除标签的条目才合并进清单，避免清单指向仍有标签的标题。
+		// removedKeys 由迁移执行过程精确记录（path:line），不靠解析错误文本反推。
+		const edits = this.scan.hits
+			.filter((hit) => apply.removedKeys.has(`${hit.path}:${hit.line}`))
+			.map((hit) => ({ path: hit.path, key: hit.key, depth: hit.depth as Depth }));
+		if (edits.length > 0) {
+			const merged = await this.plugin.store.mutate(edits);
+			if (!merged.ok) {
+				lines.push(`⚠ 清单合并失败：${merged.error ?? "未知错误"}`);
+			} else if (merged.changed) {
+				lines.push("清单合并：已写入");
+			} else {
+				lines.push("清单合并：内容未变化（本就一致）");
+			}
+		}
+		return lines.join("\n");
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
