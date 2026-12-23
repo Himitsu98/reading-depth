@@ -1,55 +1,73 @@
-/* Reading Depth: 标题上色。颜色经由 body 上注入的 CSS 变量生效，
-   浅/深主题分别取值（见 src/settings.ts 注入的 <style>）。 */
+/* Reading Depth: 标题上色。颜色链（用户裁决 2026-12-23）：
+   精读 = 主题彩虹级色链 var(--rd-intensive, var(--hN-accent-color, var(--hN-color)))
+     ——跟随主题对各级标题的原生配色（Border: h1红/h2橙/h3黄…），主题没定义
+        accent 色就落回标题原色；设置页填自定义色时 --rd-intensive 覆盖全链。
+   略读 = var(--rd-skim, var(--text-faint)) —— 主题的弱化文字色。
+   --rd-intensive/--rd-skim 只在用户填写自定义色时注入（见 settings.ts），
+   默认不注入，让 fallback 链生效。 */
 
-/* 阅读模式：整行（含行内元素）统一颜色，压过主题的标题着色。 */
-.markdown-rendered h1.rd-intensive,
-.markdown-rendered h2.rd-intensive,
-.markdown-rendered h3.rd-intensive,
-.markdown-rendered h4.rd-intensive,
-.markdown-rendered h5.rd-intensive,
-.markdown-rendered h6.rd-intensive,
-.markdown-rendered h1.rd-intensive *,
-.markdown-rendered h2.rd-intensive *,
-.markdown-rendered h3.rd-intensive *,
-.markdown-rendered h4.rd-intensive *,
-.markdown-rendered h5.rd-intensive *,
-.markdown-rendered h6.rd-intensive * {
-	color: var(--rd-intensive) !important;
+/* ── 阅读模式：精读按级别分色 ── */
+.markdown-rendered h1.rd-intensive, .markdown-rendered h1.rd-intensive * {
+	color: var(--rd-intensive, var(--h1-accent-color, var(--h1-color))) !important;
+}
+.markdown-rendered h2.rd-intensive, .markdown-rendered h2.rd-intensive * {
+	color: var(--rd-intensive, var(--h2-accent-color, var(--h2-color))) !important;
+}
+.markdown-rendered h3.rd-intensive, .markdown-rendered h3.rd-intensive * {
+	color: var(--rd-intensive, var(--h3-accent-color, var(--h3-color))) !important;
+}
+.markdown-rendered h4.rd-intensive, .markdown-rendered h4.rd-intensive * {
+	color: var(--rd-intensive, var(--h4-accent-color, var(--h4-color))) !important;
+}
+.markdown-rendered h5.rd-intensive, .markdown-rendered h5.rd-intensive * {
+	color: var(--rd-intensive, var(--h5-accent-color, var(--h5-color))) !important;
+}
+.markdown-rendered h6.rd-intensive, .markdown-rendered h6.rd-intensive * {
+	color: var(--rd-intensive, var(--h6-accent-color, var(--h6-color))) !important;
 }
 
-.markdown-rendered h1.rd-skim,
-.markdown-rendered h2.rd-skim,
-.markdown-rendered h3.rd-skim,
-.markdown-rendered h4.rd-skim,
-.markdown-rendered h5.rd-skim,
-.markdown-rendered h6.rd-skim,
-.markdown-rendered h1.rd-skim *,
-.markdown-rendered h2.rd-skim *,
-.markdown-rendered h3.rd-skim *,
-.markdown-rendered h4.rd-skim *,
-.markdown-rendered h5.rd-skim *,
-.markdown-rendered h6.rd-skim * {
-	color: var(--rd-skim) !important;
+/* 阅读模式：略读统一淡色。 */
+.markdown-rendered h1.rd-skim, .markdown-rendered h1.rd-skim *,
+.markdown-rendered h2.rd-skim, .markdown-rendered h2.rd-skim *,
+.markdown-rendered h3.rd-skim, .markdown-rendered h3.rd-skim *,
+.markdown-rendered h4.rd-skim, .markdown-rendered h4.rd-skim *,
+.markdown-rendered h5.rd-skim, .markdown-rendered h5.rd-skim *,
+.markdown-rendered h6.rd-skim, .markdown-rendered h6.rd-skim * {
+	color: var(--rd-skim, var(--text-faint)) !important;
 }
 
-/* 编辑模式（Live Preview）：行级 decoration，覆盖 cm-header-* 的 span 颜色。 */
-.cm-line.rd-intensive,
-.cm-line.rd-intensive span[class*="cm-header"] {
-	color: var(--rd-intensive) !important;
+/* ── 编辑模式（Live Preview）：CM 装饰带级别类 rd-hN，同样按级分色 ── */
+.cm-line.rd-intensive.rd-h1, .cm-line.rd-intensive.rd-h1 span[class*="cm-header"] {
+	color: var(--rd-intensive, var(--h1-accent-color, var(--h1-color))) !important;
+}
+.cm-line.rd-intensive.rd-h2, .cm-line.rd-intensive.rd-h2 span[class*="cm-header"] {
+	color: var(--rd-intensive, var(--h2-accent-color, var(--h2-color))) !important;
+}
+.cm-line.rd-intensive.rd-h3, .cm-line.rd-intensive.rd-h3 span[class*="cm-header"] {
+	color: var(--rd-intensive, var(--h3-accent-color, var(--h3-color))) !important;
+}
+.cm-line.rd-intensive.rd-h4, .cm-line.rd-intensive.rd-h4 span[class*="cm-header"] {
+	color: var(--rd-intensive, var(--h4-accent-color, var(--h4-color))) !important;
+}
+.cm-line.rd-intensive.rd-h5, .cm-line.rd-intensive.rd-h5 span[class*="cm-header"] {
+	color: var(--rd-intensive, var(--h5-accent-color, var(--h5-color))) !important;
+}
+.cm-line.rd-intensive.rd-h6, .cm-line.rd-intensive.rd-h6 span[class*="cm-header"] {
+	color: var(--rd-intensive, var(--h6-accent-color, var(--h6-color))) !important;
 }
 
-.cm-line.rd-skim,
-.cm-line.rd-skim span[class*="cm-header"] {
-	color: var(--rd-skim) !important;
+.cm-line.rd-skim, .cm-line.rd-skim span[class*="cm-header"] {
+	color: var(--rd-skim, var(--text-faint)) !important;
 }
 
-/* 大纲视图：类只加在 .tree-item-self 上（.tree-item 是嵌套容器，染色会波及子项）。 */
+/* ── 大纲视图：无级别信息，精读取 h2 级色（教材章节以 h2/h3 为主的中性选择）；
+   类只加在 .tree-item-self 上（.tree-item 是嵌套容器，染色会波及子项）。 */
 .tree-item-self.rd-intensive .tree-item-inner {
-	color: var(--rd-intensive) !important;
+	color: var(--rd-intensive, var(--h2-accent-color, var(--h2-color))) !important;
 }
 
 .tree-item-self.rd-skim .tree-item-inner {
-	color: var(--rd-skim) !important;
+	color: var(--rd-skim, var(--text-faint)) !important;
 }
 
 /* 设置页。 */

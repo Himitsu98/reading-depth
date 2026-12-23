@@ -17,6 +17,7 @@ import type { ColorVariableHandle, ReadingDepthSettings } from "./settings";
 import {
 	DEFAULT_SETTINGS,
 	installColorVariables,
+	migrateColorSettings,
 	ReadingDepthSettingTab,
 } from "./settings";
 
@@ -211,6 +212,9 @@ export default class ReadingDepthPlugin extends Plugin {
 			...DEFAULT_SETTINGS,
 			...((await this.loadData()) as Partial<ReadingDepthSettings> | null),
 		};
+		// 旧版本的固定红/显式 var(--text-faint) 在新语义下等于「跟随主题」，
+		// 归一为哨兵；迁移发生时落盘一次，避免每次启动重复判断。
+		if (migrateColorSettings(this.settings)) await this.saveSettings();
 	}
 
 	async saveSettings(): Promise<void> {

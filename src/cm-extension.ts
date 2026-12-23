@@ -44,7 +44,17 @@ const invalidateField = StateField.define<number>({
 	},
 });
 
-const intensiveLine = Decoration.line({ class: "rd-intensive" });
+// 精读按标题级别发类（rd-intensive rd-hN）：用户裁决精读遵循主题各级
+// 标题颜色（--hN-accent-color 彩虹级色），编辑模式行装饰必须带级别。
+const intensiveLines = new Map<number, ReturnType<typeof Decoration.line>>();
+function intensiveLineFor(level: number): ReturnType<typeof Decoration.line> {
+	let deco = intensiveLines.get(level);
+	if (!deco) {
+		deco = Decoration.line({ class: `rd-intensive rd-h${level}` });
+		intensiveLines.set(level, deco);
+	}
+	return deco;
+}
 const skimLine = Decoration.line({ class: "rd-skim" });
 
 /**
@@ -67,7 +77,11 @@ function buildDecorations(view: EditorView, config: ScanConfig): DecorationSet {
 		if (depth !== "intensive" && depth !== "skim") continue;
 		// CM 行号 1-based，扫描索引 0-based。
 		const line = doc.line(heading.line + 1);
-		builder.add(line.from, line.from, depth === "intensive" ? intensiveLine : skimLine);
+		builder.add(
+			line.from,
+			line.from,
+			depth === "intensive" ? intensiveLineFor(heading.level) : skimLine,
+		);
 	}
 	return builder.finish();
 }

@@ -21,12 +21,38 @@ export interface ReadingDepthSettings {
 	skimDark: string;
 }
 
+/**
+ * 颜色槽的「跟随主题」哨兵值（用户裁决 2026-12-23）：
+ * 精读默认遵循主题各级标题色（--hN-accent-color 彩虹链，CSS fallback 实现），
+ * 略读默认 --text-faint——两者都不需要注入变量，CSS 里 fallback 链兜住。
+ * 用户在设置页填入合法 CSS 颜色即覆盖整条链。
+ */
+export const THEME_SENTINEL = "theme";
+
 export const DEFAULT_SETTINGS: ReadingDepthSettings = {
-	intensiveLight: "#c92a2a",
-	intensiveDark: "#ff8787",
-	skimLight: "var(--text-faint)",
-	skimDark: "var(--text-faint)",
+	intensiveLight: THEME_SENTINEL,
+	intensiveDark: THEME_SENTINEL,
+	skimLight: THEME_SENTINEL,
+	skimDark: THEME_SENTINEL,
 };
+
+/**
+ * 旧版本设置的值迁移：v0.1 的固定红与 var(--text-faint) 显式值
+ * 在新语义下都等于「跟随主题」，归一为哨兵；用户真改过的自定义色保留。
+ */
+export function migrateColorSettings(s: ReadingDepthSettings): boolean {
+	const legacyThemeValues = new Set(["#c92a2a", "#ff8787", "var(--text-faint)", "theme"]);
+	let changed = false;
+	for (const key of ["intensiveLight", "intensiveDark", "skimLight", "skimDark"] as const) {
+		if (typeof s[key] !== "string" || legacyThemeValues.has(s[key].trim())) {
+			if (s[key] !== THEME_SENTINEL) {
+				s[key] = THEME_SENTINEL;
+				changed = true;
+			}
+		}
+	}
+	return changed;
+}
 
 /**
  * 保守的颜色值校验：hex、rgb()/hsl()、var(--x)、颜色关键字。
@@ -87,7 +113,9 @@ export interface ColorVariableHandle {
 
 /**
  * 注入 body 作用域的 CSS 变量并返回控制句柄。
- * 设置非法值时该项回退默认色，不让错误的 CSS 进入文档。
+ * 哨兵值（跟随主题）的槽位不注入变量——CSS 里的 fallback 链自动生效；
+ * 只有用户填写了合法自定义色的槽位才注入 --rd-intensive/--rd-skim 覆盖全链。
+ * 非法值（损坏的 data.json）按哨兵处理，不让错误的 CSS 进入文档。
  */
 export function installColorVariables(
 	getSettings: () => ReadingDepthSettings,
@@ -96,16 +124,32 @@ export function installColorVariables(
 	styleEl.id = "reading-depth-colors";
 	document.head.appendChild(styleEl);
 
+	/** 该槽位是否需要注入覆盖变量；哨兵/非法值不注入。 */
+	const override = (value: unknown): string | null => {
+		if (typeof value !== "string") return null;
+		const trimmed = value.trim();
+		if (trimmed === THEME_SENTINEL || trimmed.length === 0) return null;
+		return isSafeColorValue(trimmed) ? trimmed : null;
+	};
+
 	const render = (): void => {
 		const s = getSettings();
-		const pick = (value: string, fallback: string): string =>
-			isSafeColorValue(value) ? value.trim() : fallback;
-		styleEl.textContent = [
-			`body.theme-light { --rd-intensive: ${pick(s.intensiveLight, DEFAULT_SETTINGS.intensiveLight)};`,
-			`  --rd-skim: ${pick(s.skimLight, DEFAULT_SETTINGS.skimLight)}; }`,
-			`body.theme-dark { --rd-intensive: ${pick(s.intensiveDark, DEFAULT_SETTINGS.intensiveDark)};`,
-			`  --rd-skim: ${pick(s.skimDark, DEFAULT_SETTINGS.skimDark)}; }`,
-		].join("\n");
+		const lightI = override(s.intensiveLight);
+		const lightS = override(s.skimLight);
+		const darkI = override(s.intensiveDark);
+		const darkS = override(s.skimDark);
+		const lightRules = [
+			lightI ? `--rd-intensive: ${lightI};` : "",
+			lightS ? `--rd-skim: ${lightS};` : "",
+		].filter((r) => r.length > 0);
+		const darkRules = [
+			darkI ? `--rd-intensive: ${darkI};` : "",
+			darkS ? `--rd-skim: ${darkS};` : "",
+		].filter((r) => r.length > 0);
+		const blocks: string[] = [];
+		if (lightRules.length > 0) blocks.push(`body.theme-light { ${lightRules.join(" ")} }`);
+		if (darkRules.length > 0) blocks.push(`body.theme-dark { ${darkRules.join(" ")} }`);
+		styleEl.textContent = blocks.join("\n");
 	};
 	render();
 
@@ -140,61 +184,50 @@ export class ReadingDepthSettingTab extends PluginSettingTab {
 
 		containerEl.createEl("h2", { text: "Reading Depth 阅读深度" });
 
-		new Setting(containerEl)
-			.setName("精读颜色（浅色主题）")
-			.setDesc("默认 #c92a2a。支持 hex、rgb()、var(--x) 等 CSS 颜色值。")
-			.addText((text) => {
-				text.setPlaceholder(DEFAULT_SETTINGS.intensiveLight)
-					.setValue(this.plugin.settings.intensiveLight)
-					.onChange(async (value) => {
-						if (!isSafeColorValue(value)) return;
-						this.plugin.settings.intensiveLight = value;
-						await this.plugin.saveSettings();
-					});
-				this.addSwatch(text.inputEl, () => this.plugin.settings.intensiveLight);
-			});
+		const colorSetting = (
+			name: string,
+			desc: string,
+			key: keyof ReadingDepthSettings,
+		): void => {
+			new Setting(containerEl)
+				.setName(name)
+				.setDesc(desc)
+				.addText((text) => {
+					text.setPlaceholder(DEFAULT_SETTINGS[key])
+						.setValue(this.plugin.settings[key])
+						.onChange(async (value) => {
+							const trimmed = value.trim();
+							// 留空或 theme = 跟随主题（哨兵）；其他输入必须通过安全校验，
+							// 非法值不落盘（保持原值，下一次输入重新判定）。
+							if (trimmed.length === 0 || trimmed === THEME_SENTINEL) {
+								this.plugin.settings[key] = THEME_SENTINEL;
+								await this.plugin.saveSettings();
+								return;
+							}
+							if (!isSafeColorValue(trimmed)) return;
+							this.plugin.settings[key] = trimmed;
+							await this.plugin.saveSettings();
+						});
+					this.addSwatch(text.inputEl, () => this.plugin.settings[key]);
+				});
+		};
 
-		new Setting(containerEl)
-			.setName("精读颜色（深色主题）")
-			.setDesc("默认 #ff8787。")
-			.addText((text) => {
-				text.setPlaceholder(DEFAULT_SETTINGS.intensiveDark)
-					.setValue(this.plugin.settings.intensiveDark)
-					.onChange(async (value) => {
-						if (!isSafeColorValue(value)) return;
-						this.plugin.settings.intensiveDark = value;
-						await this.plugin.saveSettings();
-					});
-				this.addSwatch(text.inputEl, () => this.plugin.settings.intensiveDark);
-			});
-
-		new Setting(containerEl)
-			.setName("略读颜色（浅色主题）")
-			.setDesc("默认 var(--text-faint)，跟随主题的弱化文本色。")
-			.addText((text) => {
-				text.setPlaceholder(DEFAULT_SETTINGS.skimLight)
-					.setValue(this.plugin.settings.skimLight)
-					.onChange(async (value) => {
-						if (!isSafeColorValue(value)) return;
-						this.plugin.settings.skimLight = value;
-						await this.plugin.saveSettings();
-					});
-				this.addSwatch(text.inputEl, () => this.plugin.settings.skimLight);
-			});
-
-		new Setting(containerEl)
-			.setName("略读颜色（深色主题）")
-			.setDesc("默认 var(--text-faint)。")
-			.addText((text) => {
-				text.setPlaceholder(DEFAULT_SETTINGS.skimDark)
-					.setValue(this.plugin.settings.skimDark)
-					.onChange(async (value) => {
-						if (!isSafeColorValue(value)) return;
-						this.plugin.settings.skimDark = value;
-						await this.plugin.saveSettings();
-					});
-				this.addSwatch(text.inputEl, () => this.plugin.settings.skimDark);
-			});
+		colorSetting(
+			"精读颜色（浅色主题）",
+			"留空或 theme = 跟随主题各级标题色（--hN-accent-color 彩虹链）。填 hex、rgb()、var(--x) 等则全级别统一覆盖。",
+			"intensiveLight",
+		);
+		colorSetting("精读颜色（深色主题）", "留空或 theme = 跟随主题各级标题色。", "intensiveDark");
+		colorSetting(
+			"略读颜色（浅色主题）",
+			"留空或 theme = 跟随主题弱化文本色（--text-faint）。",
+			"skimLight",
+		);
+		colorSetting(
+			"略读颜色（深色主题）",
+			"留空或 theme = 跟随主题弱化文本色（--text-faint）。",
+			"skimDark",
+		);
 
 		new Setting(containerEl)
 			.setName("恢复默认颜色")
