@@ -582,20 +582,21 @@ class MigrationModal extends Modal {
 		rescueCount: number;
 		remapCount: number;
 	} {
-		const collidedHits = new Set(
-			this.scan.hits.filter(
-				(hit) =>
-					hit.keyFromOccurrence &&
-					this.scan.collisions.some((c) => c.path === hit.path && c.key === hit.key),
-			),
-		);
-		const edits: Array<{ path: string; key: string; depth: Depth | null }> = [];
-		const skippedCollisions: string[] = [];
-		for (const hit of apply.appliedHits) {
-			if (collidedHits.has(hit)) {
-				skippedCollisions.push(`${hit.path} :: ${hit.key}`);
-				continue;
-			}
+		// 按 path+line 匹配而不是对象 identity：appliedHits 是执行时重扫的新对象，
+			// 与扫描期对象永不相同。
+			const collidedLines = new Set(
+				this.scan.collisions.map((c) => {
+					const hit = this.scan.hits.find((h) => h.path === c.path && h.key === c.key);
+					return hit ? `${c.path}:${hit.line}` : "";
+				}),
+			);
+			const edits: Array<{ path: string; key: string; depth: Depth | null }> = [];
+			const skippedCollisions: string[] = [];
+			for (const hit of apply.appliedHits) {
+				if (collidedLines.has(`${hit.path}:${hit.line}`)) {
+					skippedCollisions.push(`${hit.path} :: ${hit.key}`);
+					continue;
+				}
 			// 按最终文件状态重算键：陈旧行（标签没删掉）依然占用 occurrence，
 			// 键与实际渲染位置一致。
 			const finalContent = apply.finalContents.get(hit.path);
@@ -625,11 +626,9 @@ class MigrationModal extends Modal {
 				const depth = asDepth(existing[remap.oldKey]);
 				if (!depth) continue;
 				edits.push({ path, key: remap.oldKey, depth: null });
-				edits.push({
-					path,
-					key: this.plugin.store.canonicalKey(path, remap.newKey, 1),
-					depth,
-				});
+				// remap.newKey 由扫描管线产出，本就是规范化规范键，直接写入；
+				// 旧键若是手写非规范形式（a  b），这一步同时完成键的规范化。
+				edits.push({ path, key: remap.newKey, depth });
 				if (remap.rescue) rescueCount++;
 				else remapCount++;
 			}
