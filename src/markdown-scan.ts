@@ -18,8 +18,13 @@ export interface ScannedHeading {
 }
 
 const ATX = /^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*$/;
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
-const FENCE_CLOSE = /^ {0,3}(`+|~+)[ \t]*$/;
+// 围栏识别有意放宽到 7 空格缩进：CommonMark 里列表项内容的缩进是相对的，
+// 列表项内 4+ 空格缩进的围栏依然是围栏。误识别的代价只是跳过扫描
+// （不上色/不迁移，dry-run 可见），而漏识别的代价是迁移静默删掉代码块里
+// 的 #精读 标签——破坏优先防。列内标题的精确相对缩进不实现（教科笔记
+// 标题扁平），在 README 记为已知限制。
+const FENCE_OPEN = /^ {0,7}(`{3,}|~{3,})/;
+const FENCE_CLOSE = /^ {0,7}(`+|~+)[ \t]*$/;
 const FM_DELIM = /^(---|\.\.\.)\s*$/;
 const FM_OPEN = /^---\s*$/;
 
@@ -133,6 +138,9 @@ export interface MigrationTagHit {
 	occurrence: number;
 	/** 存储键（重复标题带 #N 后缀）。 */
 	key: string;
+	/** true = 键的 #N 后缀来自出现序号；false = 键就是标题字面文本。
+	 * 撞键检测只关心前者：字面键不存在歧义。 */
+	keyFromOccurrence: boolean;
 	/** 扫描时的原文整行（含标签），用于改写前一致性校验。 */
 	rawLine: string;
 	/** 删除行尾标签后的整行内容。 */
@@ -194,6 +202,7 @@ export function scanMigrationTags(content: string, path: string): MigrationTagHi
 			cleanNormalized: row.cleanNormalized,
 			occurrence: row.occurrence,
 			key: entryKeyFor(row.cleanNormalized, row.occurrence),
+			keyFromOccurrence: row.occurrence >= 2,
 			rawLine: row.heading.rawLine,
 			lineWithoutTag: row.heading.rawLine.replace(/[ \t]+#(?:精读|略读)[ \t]*$/, ""),
 		});
@@ -208,17 +217,32 @@ export function scanMigrationTags(content: string, path: string): MigrationTagHi
  * 再查该行在「迁移后世界」的出现序号，产出 旧键→新键 映射；
  * 与迁移写入键冲突的既有键让位（迁移以标签为准），无对应标题的键不动（失效条目）。
  */
+export interface KeyRemap {
+	oldKey: string;
+	newKey: string;
+	/** true = 该键被迁移写入覆盖、值需要救援；false = 普通跟随重映射。 */
+	rescue: boolean;
+}
+
+/**
+ * 既有清单键在迁移后的重映射（reviewer Blocker：迁移覆盖/错位既有手工划分）。
+ * 输入：文件内容（迁移前快照）、该文件在清单中已有的键、迁移写入键及其行号。
+ * 逻辑：按「迁移前世界」（带标签文本）解析既有键指向哪一行标题，
+ * 再查该行在「删除全部标签后的世界」的出现序号，产出 旧键→新键 映射。
+ * 与迁移写入键同名但指向别处的既有键标记 rescue——它的值会被覆盖，必须搬走；
+ * 指向同一行的不算 rescue（覆盖语义本就正确）。
+ * 目标键本身也是迁移写入键时不产出（让位：标签是迁移真值源）。
+ */
 export function computeMigrationKeyRemaps(
 	content: string,
 	existingKeys: readonly string[],
-	migrationWriteKeys: ReadonlySet<string>,
-): Array<{ oldKey: string; newKey: string }> {
+	migrationWrites: ReadonlyMap<string, number>,
+): KeyRemap[] {
 	const pre = scanMarkdownHeadings(content);
 	const preNorms = new Set(pre.map((h) => h.normalized));
 	const post = scanCleanHeadings(content);
-	const remaps: Array<{ oldKey: string; newKey: string }> = [];
+	const remaps: KeyRemap[] = [];
 	for (const oldKey of existingKeys) {
-		if (migrationWriteKeys.has(oldKey)) continue; // 迁移写入键以标签为准，不重映射
 		const { text, occurrence } = resolveEntryKey(oldKey, preNorms);
 		// 在迁移前世界中定位该键指向的标题行。
 		let seen = 0;
@@ -233,10 +257,16 @@ export function computeMigrationKeyRemaps(
 			}
 		}
 		if (targetLine < 0) continue; // 已然失效的键不动
+		const writeLine = migrationWrites.get(oldKey);
+		const isWriteKey = writeLine !== undefined;
+		if (isWriteKey && writeLine === targetLine) continue; // 指向同一行：覆盖语义正确
 		const postRow = post.find((row) => row.heading.line === targetLine);
 		if (!postRow) continue;
 		const newKey = entryKeyFor(postRow.cleanNormalized, postRow.occurrence);
-		if (newKey !== oldKey) remaps.push({ oldKey, newKey });
+		if (migrationWrites.has(newKey)) continue; // 让位：不覆盖迁移写入
+		if (newKey === oldKey && !isWriteKey) continue;
+		if (newKey === oldKey) continue; // rescue 但位置不变：无需动作
+		remaps.push({ oldKey, newKey, rescue: isWriteKey });
 	}
 	return remaps;
 }

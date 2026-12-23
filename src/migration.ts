@@ -13,6 +13,7 @@
 import type { App, TFile } from "obsidian";
 import type { ScanMatch } from "./core";
 import { scanCleanHeadings, scanMigrationTags } from "./markdown-scan";
+export { scanMigrationTags } from "./markdown-scan";
 import type { MigrationTagHit } from "./markdown-scan";
 
 export const BACKUP_ROOT = "reading-depth-backup";
@@ -67,10 +68,11 @@ export async function scanVaultForMigration(app: App): Promise<MigrationScan> {
 		else skimCount++;
 		matches.push({ path: hit.path, key: hit.key, depth: hit.depth });
 	}
-	// 撞键检测：迁移写入键 x#N 在文件中同时是「x 的第 N 次」与字面标题时，
-	// 消歧规则（出现序号优先）会让它永远绑到 x——这种条目写入即错绑，必须跳过。
+	// 撞键检测：迁移写入键 x#N 的 #N 来自出现序号、且文件中还存在字面同名标题时，
+	// 消歧规则（出现序号优先）让它永远绑到 x——写入即错绑，必须跳过。
+	// 命中本身就是那个字面标题（keyFromOccurrence=false）时无歧义，不算撞键。
 	const collisions: MigrationCollision[] = [];
-	const suffixRe = /^(.*?)#(\d+)$/;
+	const suffixRe = /^(.*)#(\d+)$/;
 	for (const filePath of files) {
 		const fileHits = hits.filter((h) => h.path === filePath);
 		const content = contentsByPath.get(filePath);
@@ -79,10 +81,9 @@ export async function scanVaultForMigration(app: App): Promise<MigrationScan> {
 			scanCleanHeadings(content).map((row) => row.cleanNormalized),
 		);
 		for (const hit of fileHits) {
+			if (!hit.keyFromOccurrence) continue;
 			const m = suffixRe.exec(hit.key);
 			if (!m) continue;
-			// 带后缀的迁移键一定来自出现序号 ≥2；此时若文件中还存在字面同名标题，
-			// 该键永错绑（消歧规则：出现序号优先）——判为撞键。
 			if (literalNorms.has(hit.key)) {
 				collisions.push({
 					path: hit.path,
@@ -128,8 +129,10 @@ export interface MigrationApplyResult {
 	removedKeys: Set<string>;
 	/** 删除成功的新鲜命中（用于合并清单；行号与键按执行时的文件状态计算）。 */
 	appliedHits: MigrationTagHit[];
-	/** 执行时各文件的新鲜内容（用于键重映射计算；仅含实际参与处理的文件）。 */
+	/** 执行时各文件的新鲜内容（迁移前快照，用于键重映射计算；仅含实际参与处理的文件）。 */
 	freshContents: Map<string, string>;
+	/** 改写成功后各文件的最终内容（用于按最终文本世界计算合并键）。 */
+	finalContents: Map<string, string>;
 	/** 扫描后文件被改动导致跳过的条目数。 */
 	staleSkipped: number;
 	errors: string[];
@@ -175,6 +178,7 @@ export async function removeTagsWithBackup(
 		removedKeys: new Set<string>(),
 		appliedHits: [],
 		freshContents: new Map<string, string>(),
+		finalContents: new Map<string, string>(),
 		staleSkipped: 0,
 		errors: [],
 	};
@@ -250,16 +254,21 @@ async function applyToFile(
 		const lines = content.split("\n");
 		const pending: MigrationTagHit[] = [];
 		for (const fresh of usable) {
-			if (lines[fresh.line] !== fresh.rawLine) {
+			// 扫描层的 rawLine/lineWithoutTag 已去 \r；split 后的原始行可能带 \r（CRLF 文件），
+			// 比对与替换都按去 \r 口径、写回时把原行的 \r 补回去，不顺便改变文件换行风格。
+			const originalLine = lines[fresh.line];
+			const trailingCr = originalLine.endsWith("\r") ? "\r" : "";
+			if (originalLine.replace(/\r+$/, "") !== fresh.rawLine) {
 				// 单次读取的内容不应再变化；防御性保留校验，失败只影响该行。
 				result.errors.push(`${path}:${fresh.line + 1} 行内容异常，该标签未删除`);
 				continue;
 			}
-			lines[fresh.line] = fresh.lineWithoutTag;
+			lines[fresh.line] = fresh.lineWithoutTag + trailingCr;
 			pending.push(fresh);
 		}
 		if (pending.length === 0) return;
-		await app.vault.modify(file as TFile, lines.join("\n"));
+		const finalContent = lines.join("\n");
+		await app.vault.modify(file as TFile, finalContent);
 		result.modifiedFiles++;
 		// 只有 modify 成功后才记账——改写失败的条目绝不进入清单合并。
 		for (const fresh of pending) {
@@ -267,6 +276,7 @@ async function applyToFile(
 			result.removedKeys.add(`${path}:${fresh.line}`);
 			result.appliedHits.push(fresh);
 		}
+		result.finalContents.set(path, finalContent);
 	} catch (e) {
 		result.errors.push(`${path}：改写失败（${(e as Error).message}）`);
 	}

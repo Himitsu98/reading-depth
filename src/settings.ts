@@ -40,13 +40,39 @@ export function isSafeColorValue(value: unknown): boolean {
 	if (v.length === 0 || v.length > 64) return false;
 	if (/["';<>{}\\]/.test(v)) return false;
 	if (/\/\*|\*\//.test(v)) return false;
-	// 合法形态白名单：#hex、rgb()/hsl() 等函数、var()、CSS 标识符。
+	// 合法形态白名单：#hex、rgb()/hsl() 等函数（括号配平）、var()、已知颜色关键字。
 	if (/^#[0-9a-fA-F]{3,8}$/.test(v)) return true;
-	if (/^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\([\d\s.,%()a-zA-Z-]+\)$/i.test(v)) return true;
+	if (/^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\([\d\s.,%()a-zA-Z-]+\)$/i.test(v)) {
+		return balancedParens(v);
+	}
 	if (/^var\(--[\w-]+(\s*,\s*[^)]+)?\)$/.test(v)) return true;
-	if (/^[a-zA-Z]+$/.test(v)) return true;
+	if (CSS_COLOR_KEYWORDS.has(v.toLowerCase())) return true;
 	return false;
 }
+
+/** 括号配平检查：rgb((1) 这类不平衡值即使字符合法也拒绝。 */
+function balancedParens(v: string): boolean {
+	let depth = 0;
+	for (const ch of v) {
+		if (ch === "(") depth++;
+		else if (ch === ")") {
+			depth--;
+			if (depth < 0) return false;
+		}
+	}
+	return depth === 0;
+}
+
+/** CSS 命名颜色关键字（常见集；完整列表太长，未覆盖的关键字会回退默认色）。 */
+const CSS_COLOR_KEYWORDS = new Set([
+	"red", "orange", "yellow", "green", "blue", "purple", "pink", "brown", "black", "white",
+	"gray", "grey", "cyan", "magenta", "lime", "olive", "navy", "teal", "maroon", "silver",
+	"gold", "coral", "salmon", "tomato", "orchid", "violet", "indigo", "crimson", "azure",
+	"beige", "ivory", "khaki", "lavender", "plum", "tan", "transparent", "rebeccapurple",
+	"darkred", "darkgreen", "darkblue", "darkorange", "darkviolet", "darkcyan", "darkgray",
+	"lightgray", "lightgrey", "lightpink", "hotpink", "deeppink", "skyblue", "steelblue",
+	"royalblue", "seagreen", "forestgreen", "firebrick",
+]);
 
 export interface ColorVariableHandle {
 	/** 设置变化后重渲染变量（不重挂 <style> 元素）。 */
@@ -218,7 +244,9 @@ export class ReadingDepthSettingTab extends PluginSettingTab {
 		const swatch = document.createElement("span");
 		swatch.className = "rd-color-preview";
 		const paint = (): void => {
-			const value = getColor().trim();
+			// getColor 可能返回损坏 data.json 里的非字符串——先守卫再 trim。
+			const raw: unknown = getColor();
+			const value = typeof raw === "string" ? raw.trim() : "";
 			swatch.style.background = isSafeColorValue(value) && value.startsWith("#") ? value : "transparent";
 		};
 		paint();

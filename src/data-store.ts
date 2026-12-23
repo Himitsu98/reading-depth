@@ -257,7 +257,9 @@ export class DepthStore {
 		const norm = normalizeHeadingKey(normalizedText);
 		if (entries) {
 			const norms = this.normsForPath(path);
-			for (const key of Object.keys(entries)) {
+			// 排序后遍历：多个键规范化到同一目标时结果确定性，
+			// 不依赖对象键插入顺序（冷热加载路径一致）。
+			for (const key of Object.keys(entries).sort()) {
 				const resolved = resolveEntryKey(key, norms);
 				if (resolved.text === norm && resolved.occurrence === occurrence) {
 					return key;

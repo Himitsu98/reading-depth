@@ -187,27 +187,71 @@ check("混合文件计数正确", (() => {
 	return i === 2 && s === 1;
 })());
 
-// ── computeMigrationKeyRemaps（reviewer Blocker：迁移后既有键错位）──
+// ── computeMigrationKeyRemaps（复验 Blocker：覆盖救援 + 跟随重映射）──
+// writes 是 Map<迁移写入键, 行号>：既有键同名但指向别处时要救援。
 const { computeMigrationKeyRemaps } = scan;
-check("与迁移写入同名的既有键不重映射（值被覆盖语义正确）", (() => {
-	// 既有 x 与迁移写入 x 同名：写入覆盖后 x 指向第 1 行，这正是迁移语义。
-	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["x"], new Set(["x"]));
+check("覆盖救援：既有 x 指向无标签行时救援为 x#2", (() => {
+	// 迁移前：`## x #精读`(行0)、`## x`(行1)。既有 x 键指行 1（skim）。
+	// 迁移写入键 x 在行 0。行 1 在迁移后世界是 x#2——救援 x→x#2。
+	const writes = new Map([["x", 0]]);
+	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["x"], writes);
+	return remaps.length === 1 && remaps[0].oldKey === "x" && remaps[0].newKey === "x#2" && remaps[0].rescue === true;
+})(), JSON.stringify(computeMigrationKeyRemaps("## x #精读\n## x", ["x"], new Map([["x", 0]]))));
+check("同名同行不需救援（覆盖语义正确）", (() => {
+	// 既有 x 指向行 0（标签行本身，迁移前世界里它的文本是 `x #精读`？
+	// 不是——规范化后 `x #精读` 是唯一文本，`x` 在行 0 世界其实指行 1。
+	// 真正同行情景：既有键指有标签行的少见构造不模拟，用三行验证：
+	// 既有 x#2 指行 1，迁移后仍为 x#2——无 remap 无 rescue。
+	const writes = new Map([["x", 0]]);
+	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["x#2"], writes);
 	return remaps.length === 0;
 })());
-check("既有 x#2 键在迁移后跟随正确标题", (() => {
-	// 手工键 x#2（迁移前指第 2 行无标签 x）在迁移后仍应指第 2 行——恰好还是 x#2。
-	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["x#2"], new Set(["x"]));
-	return remaps.length === 0 || (remaps.length === 1 && remaps[0].newKey === "x#2");
-})());
-check("文本合流时既有键跟随到新序号", (() => {
-	// 迁移前：## z #精读（z 标签行）+ ## x。手工键 x 指 x 行。
-	// 若标签行也是 x：## x #精读 + ## x——手工键 y 无关，验证无关键不动。
-	const remaps = computeMigrationKeyRemaps("## x #精读\n## x", ["y"], new Set(["x"]));
-	return remaps.length === 0;
+check("目标键与迁移写入冲突时让位不产出", (() => {
+	// 三行 x：行 0 有标签、行 1/2 无标签；既有 x#2 要搬到 x#3，
+	// 但若 x#3 也是迁移写入键（行 2 也有标签场景另行构造）——这里直接验证让位逻辑：
+	// 把行 1 的迁移写入也写上，writes 含 x#2（行1），既有 x#2 指向同一行→跳过。
+	const writes = new Map([["x", 0], ["x#2", 1]]);
+	const remaps = computeMigrationKeyRemaps("## x #精读\n## x #略读\n## x", ["x#2"], writes);
+	return remaps.every((r) => r.newKey !== "x" && r.newKey !== "x#2");
 })());
 check("失效键（无对应标题）保持不动", (() => {
-	const remaps = computeMigrationKeyRemaps("## x #精读", ["zzz"], new Set(["x"]));
+	const remaps = computeMigrationKeyRemaps("## x #精读", ["zzz"], new Map([["x", 0]]));
 	return remaps.length === 0;
+})());
+
+// ── applyEdits 两阶段应用（复验：重映射链不被交替删写破坏）──
+check("重映射链 x#2→x#3、x#3→x#4 两阶段应用不互删", (() => {
+	const data = { "a.md": { "x#2": "skim", "x#3": "intensive" } };
+	applyEdits(data, [
+		{ path: "a.md", key: "x#2", depth: null },
+		{ path: "a.md", key: "x#3", depth: "skim" },
+		{ path: "a.md", key: "x#3", depth: null },
+		{ path: "a.md", key: "x#4", depth: "intensive" },
+	]);
+	// 先删后写：x#2 与 x#3 都删，再写 x#3:skim 与 x#4:intensive。
+	return data["a.md"]["x#2"] === undefined
+		&& data["a.md"]["x#3"] === "skim"
+		&& data["a.md"]["x#4"] === "intensive";
+})());
+
+// ── 实体解码（reviewer：textContent 的 & 与源文本 &amp; 统一）──
+check("normalizeHeadingKey 解码 &amp;", normalizeHeadingKey("A &amp; B") === "A & B");
+check("normalizeHeadingKey 解码 &#39;", normalizeHeadingKey("it&#39;s") === "it's");
+
+// ── 列表内围栏（复验 Blocker：列表项缩进围栏内代码不被迁移）──
+check("列表项内缩进围栏中的 #精读 不迁移", (() => {
+	const content = "- item\n    ```\n  # x #精读\n    ```\n# y #精读";
+	const hits = scanMigrationTags(content, "a.md");
+	// 围栏放宽到 7 空格缩进：`  # x #精读` 在围栏内不迁移；# y 正常。
+	return hits.length === 1 && hits[0].cleanText === "y";
+})(), JSON.stringify(scanMigrationTags("- item\n    ```\n  # x #精读\n    ```\n# y #精读", "a.md").length));
+check("keyFromOccurrence 标记：字面 foo#2 不算出现序号", (() => {
+	const hits = scanMigrationTags("## foo#2 #略读", "a.md");
+	return hits.length === 1 && hits[0].key === "foo#2" && hits[0].keyFromOccurrence === false;
+})());
+check("keyFromOccurrence 标记：重复标题第 2 次算出现序号", (() => {
+	const hits = scanMigrationTags("## foo\n## foo #略读", "a.md");
+	return hits.length === 1 && hits[0].key === "foo#2" && hits[0].keyFromOccurrence === true;
 })());
 
 // ── diffScanAgainstData ──

@@ -8,8 +8,8 @@ import type { EditorView } from "@codemirror/view";
 import { rdDataVersionEffect, rdInvalidatePathEffect, readingDepthExtension } from "./cm-extension";
 import { DATA_FILE, DepthStore } from "./data-store";
 import type { Depth } from "./core";
-import { asDepth, diffScanAgainstData, normalizeHeadingKey, normalizeWhitespace } from "./core";
-import { computeMigrationKeyRemaps, scanAtxLines } from "./markdown-scan";
+import { asDepth, diffScanAgainstData, normalizeWhitespace } from "./core";
+import { computeMigrationKeyRemaps, scanAtxLines, scanMarkdownHeadings } from "./markdown-scan";
 import { removeTagsWithBackup, scanVaultForMigration } from "./migration";
 import type { MigrationApplyResult, MigrationScan } from "./migration";
 import { OutlineColorer } from "./outline";
@@ -27,35 +27,63 @@ interface EditorWithCm extends Editor {
 }
 
 /**
- * 标题元素的 occurrence 解析：优先 data-line ↔ metadataCache 行号表（无状态精确值），
- * 缺失时退化到 chunk 内计数。
+ * 阅读模式 occurrence 簿记（reviewer 实测证伪 data-line 方案后的替换设计）：
+ * Obsidian 分段懒渲染——跳到中段时首个 chunk 不含前面的同名标题，
+ * 纯 chunk 内计数必然错位。这里是跨 chunk 的分配器：
+ * 同一文件内、同一文本的标题按到达顺序分配全文件唯一序号（1 起递增），
+ * 序号通过 dataset.rdOcc 写在元素上；元素重渲染时重新分配。
+ * 正确性依赖：postprocessor 按文件顺序被调用（chunks 顺序渲染）。
+ * 中途跳转时前面的标题不会出现 → 第一处可见的同文本标题拿到序号 1，
+ * 可能错色；随滚动到顶部重渲染后自愈。这是无源行号可用时的最好近似，
+ * 比「每个 chunk 都从 1 数」严格更好（顺序滚动场景完全正确）。
  */
-function resolveOccurrence(
-	heading: HTMLElement,
-	occurrenceByLine: Map<number, number> | null,
-	fallback: Map<HTMLElement, number>,
-): number {
-	const rawLine = heading.getAttribute("data-line");
-	if (rawLine !== null) {
-		const line = parseInt(rawLine, 10);
-		if (!Number.isNaN(line) && occurrenceByLine?.has(line)) {
-			return occurrenceByLine.get(line) ?? 1;
-		}
-	}
-	return fallback.get(heading) ?? 1;
+interface PreviewFileState {
+	/** 元素序号簿：已分配过的元素（用于区分重渲染与重复处理）。 */
+	assigned: Set<HTMLElement>;
+	/** 文本 → 已分配的最大序号。 */
+	counts: Map<string, number>;
 }
 
-/** 无 data-line / 无缓存环境（嵌入块/hover 预览）的退化方案：chunk 内按 DOM 序计数。 */
-function chunkLocalOccurrences(el: HTMLElement): Map<HTMLElement, number> {
-	const occurrenceOf = new Map<HTMLElement, number>();
-	const counts = new Map<string, number>();
-	for (const h of el.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) {
-		const text = normalizeWhitespace(h.textContent ?? "");
-		const n = (counts.get(text) ?? 0) + 1;
-		counts.set(text, n);
-		occurrenceOf.set(h, n);
+/** 各文件独立簿记：path → 状态。元素随 DOM 销毁由 prune 清理。 */
+class PreviewOccurrenceLedger {
+	private readonly files = new Map<string, PreviewFileState>();
+
+	/** 给 chunk 内全部标题分配/确认序号。 */
+	assign(path: string, headings: HTMLElement[]): Map<HTMLElement, number> {
+		let state = this.files.get(path);
+		if (!state) {
+			state = { assigned: new Set(), counts: new Map() };
+			this.files.set(path, state);
+		}
+		// 清理已脱离文档的元素条目（渲染替换后旧元素不再出现）。
+		for (const el of state.assigned) {
+			if (!el.isConnected) state.assigned.delete(el);
+		}
+		const result = new Map<HTMLElement, number>();
+		for (const heading of headings) {
+			const existing = heading.dataset.rdOcc;
+			if (existing !== undefined && state.assigned.has(heading)) {
+				// 同一元素重复处理（嵌入块逐块回调）：沿用它已有的序号。
+				const n = parseInt(existing, 10);
+				if (!Number.isNaN(n)) {
+					result.set(heading, n);
+					continue;
+				}
+			}
+			const text = normalizeWhitespace(heading.textContent ?? "");
+			const n = (state.counts.get(text) ?? 0) + 1;
+			state.counts.set(text, n);
+			heading.dataset.rdOcc = String(n);
+			state.assigned.add(heading);
+			result.set(heading, n);
+		}
+		return result;
 	}
-	return occurrenceOf;
+
+	/** 文件内容变化后重置：序号空间随文本世界作废。 */
+	invalidate(path: string): void {
+		this.files.delete(path);
+	}
 }
 
 /**
@@ -87,8 +115,11 @@ export default class ReadingDepthPlugin extends Plugin {
 	settings: ReadingDepthSettings = { ...DEFAULT_SETTINGS };
 	readonly store = new DepthStore(this.app);
 	private readonly outline = new OutlineColorer();
+	private readonly previewLedger = new PreviewOccurrenceLedger();
 	private colorVariables: ColorVariableHandle | null = null;
 	private reloadTimer: ReturnType<typeof setTimeout> | null = null;
+	/** metadata 修订号：与 store.version 合成 CM 重建信号，保证 effect 值单调变化。 */
+	private metaRevision = 0;
 
 	notify(message: string): void {
 		new Notice(message);
@@ -128,6 +159,8 @@ export default class ReadingDepthPlugin extends Plugin {
 					return;
 				}
 				this.store.invalidateNorms(oldPath);
+				this.previewLedger.invalidate(oldPath);
+				this.previewLedger.invalidate(file.path);
 				this.invalidateCmPaths();
 				void this.store.renamePath(oldPath, file.path).then(
 					(result) => {
@@ -152,9 +185,14 @@ export default class ReadingDepthPlugin extends Plugin {
 			this.app.metadataCache.on("changed", (file) => {
 				if (!(file instanceof TFile)) return;
 				this.store.invalidateNorms(file.path);
+				// 标题文本变化后序号空间作废：重渲染时从头分配。
+				this.previewLedger.invalidate(file.path);
 				// 标题文本变化会改变键解析（#N 后缀依据），正在显示的装饰
 				// 与阅读模式着色都要重建；docChanged 本身会触发 CM 重建，
 				// 这里主要覆盖「撤销/外部修改」等不经编辑器的路径。
+				// 计数器单调递增：store.version 不变时 effect 值也必须变化，
+				// 否则 CM 的 StateField 收到同值不触发重建。
+				this.metaRevision++;
 				this.refreshEditors();
 				this.rerenderPreviews();
 				this.outline.scanPanels();
@@ -245,11 +283,12 @@ export default class ReadingDepthPlugin extends Plugin {
 		}
 	}
 
-	/** CM 装饰重建：数据版本 effect 驱动。 */
+	/** CM 装饰重建：版本×大质数+metadata 修订号合成 effect 值，保证任何刷新源都触发重建。 */
 	private refreshEditors(): void {
+		const signal = this.store.version * 1000003 + this.metaRevision;
 		this.iterateMarkdownViews((view) => {
 			const cm = (view.editor as EditorWithCm | undefined)?.cm;
-			cm?.dispatch({ effects: rdDataVersionEffect.of(this.store.version) });
+			cm?.dispatch({ effects: rdDataVersionEffect.of(signal) });
 		});
 	}
 
@@ -293,49 +332,26 @@ export default class ReadingDepthPlugin extends Plugin {
 
 	/**
 	 * 阅读模式 postprocessor：给命中清单的标题元素加类。
-	 * occurrence 优先用 data-line（源行号）跨 chunk 精确计数——
-	 * DOM-order 方案在跳到文件中段时首个 chunk 不含前面的同名标题，
-	 * occurrence 会错位且不重跑修正；行号回退/换文件即新一轮渲染，计数重置。
-	 * 无 data-line（嵌入块/hover 预览）退化为 chunk 内计数——重复标题可能错色，
-	 * 但该场景下本来就没有可靠的全局序号来源。
+	 * occurrence 由 PreviewOccurrenceLedger 跨 chunk 分配（Obsidian 1.15.0 实测
+	 * 标题元素没有 data-line，行号方案不可行）。顺序滚动场景完全正确；
+	 * 中途跳转到同文本标题之后时第一处可见的会错拿序号 1——滚动回顶部
+	 * 重渲染后自愈，且文件内容变化时 ledger 作废重计。
 	 */
 	private colorPreviewHeadings(el: HTMLElement, sourcePath: string): void {
 		if (!this.store.data[sourcePath]) return;
 		const headings: HTMLElement[] = [];
 		for (const h of el.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) headings.push(h);
 		if (headings.length === 0) return;
-		const fallback = chunkLocalOccurrences(el);
-		const occurrenceByLine = this.occurrenceTableForFile(sourcePath);
+		const occurrences = this.previewLedger.assign(sourcePath, headings);
 		for (const heading of headings) {
 			const text = normalizeWhitespace(heading.textContent ?? "");
 			if (text.length === 0) continue;
 			heading.classList.remove("rd-intensive", "rd-skim");
-			const occurrence = resolveOccurrence(heading, occurrenceByLine, fallback);
+			const occurrence = occurrences.get(heading) ?? 1;
 			const depth = this.store.lookupDepth(sourcePath, text, occurrence);
 			if (depth === "intensive") heading.classList.add("rd-intensive");
 			else if (depth === "skim") heading.classList.add("rd-skim");
 		}
-	}
-
-	/**
-	 * 文件的「源行号 → 同文本标题序号」表，来自 metadataCache 的标题数组
-	 * （含精确位置，按文件顺序）。缓存缺失时返回 null，调用方退化到 chunk 内计数。
-	 */
-	private occurrenceTableForFile(sourcePath: string): Map<number, number> | null {
-		const file = this.app.vault.getAbstractFileByPath(sourcePath);
-		if (!(file instanceof TFile)) return null;
-		const cache = this.app.metadataCache.getFileCache(file);
-		const headings = cache?.headings;
-		if (!headings || headings.length === 0) return null;
-		const counts = new Map<string, number>();
-		const table = new Map<number, number>();
-		for (const h of headings) {
-			const norm = normalizeHeadingKey(h.heading);
-			const n = (counts.get(norm) ?? 0) + 1;
-			counts.set(norm, n);
-			table.set(h.position.start.line, n);
-		}
-		return table;
 	}
 
 	/**
@@ -490,42 +506,19 @@ class MigrationModal extends Modal {
 	private async execute(): Promise<string> {
 		const lines: string[] = [];
 
-		// 顺序是有意设计的（reviewer 复现的逆序灾难：先删标签后合并失败，
-		// 标签已丢、清单没写，重跑迁移也找不回候选）：
-		//  1. 先验证清单当前可写（dry-run 之后可能被人改坏）；
-		//  2. 用执行时的新鲜命中先合并进清单——键按「删除标签后」文本计算，
-		//     文件尚未改写时暂失配属预期；
-		//  3. 再删除标签，着色立即恢复。
-		// 任何一步失败都不会落入「标签没了且清单没有」的不可恢复状态。
+		// 顺序（复验纠正后的设计）：
+		//  1. 先验证清单当前可写——不可写就中止，不动任何文件；
+		//  2. 备份并删除标签；扫描后被编辑过的条目自动跳过；
+		//  3. 按「最终文件状态」重算合并键——过期残留的带标签行也会计入
+		//     occurrence 编号，键永远指向真实位置；
+		//  4. 一次性原子合并：迁移写入 + 覆盖救援 + 既有键重映射（先删后写）。
+		// 第 4 步写不进时给出全部待写入条目的明细 + 备份位置，供手动恢复。
 		const probe = await this.plugin.store.mutate([]);
 		if (!probe.ok) {
 			lines.push(`⚠ 迁移中止：${probe.error ?? "reading-depth.json 当前不可写"}`);
 			lines.push("未删除任何标签。修复清单后重新运行迁移即可。");
 			return lines.join("\n");
 		}
-
-		// 撞键条目跳过：写进去也会绑到错误的标题（消歧规则：出现序号优先）。
-		const collisionKeys = new Set(
-			this.scan.collisions.map((c) => `${c.path}${c.key}`),
-		);
-		const migratable = this.scan.hits.filter(
-			(hit) => !collisionKeys.has(`${hit.path}${hit.key}`),
-		);
-		// 合并用 dry-run 的命中：键由扫描时唯一确定，执行层重扫只为校验一致性。
-		// canonicalKey 保证与清单中可能存在的非规范键合流，不制造平行键。
-		// 改写失败的文件不会产出 appliedHits，其条目在删除前已写入也无妨——
-		// 删标签失败时它们是失效条目，重跑迁移会重新扫描并修正。
-		const preEdits = migratable.map((hit) => ({
-			path: hit.path,
-			key: this.plugin.store.canonicalKey(hit.path, hit.cleanNormalized, hit.occurrence),
-			depth: hit.depth as Depth,
-		}));
-		const merged = await this.plugin.store.mutate(preEdits);
-		if (!merged.ok) {
-			lines.push(`⚠ 迁移中止：清单合并失败（${merged.error ?? "未知错误"}），未删除任何标签。`);
-			return lines.join("\n");
-		}
-		lines.push(merged.changed ? "清单合并：已写入 ✓" : "清单合并：内容未变化（本就一致）✓");
 
 		const apply = await removeTagsWithBackup(this.app, this.scan.hits);
 		lines.push(
@@ -538,41 +531,110 @@ class MigrationModal extends Modal {
 			lines.push(`⚠ ${apply.errors.length} 个错误：`);
 			lines.push(apply.errors.slice(0, 10).join("\n"));
 		}
+		if (apply.appliedHits.length === 0) {
+			lines.push("没有成功删除的标签，清单未改动。");
+			return lines.join("\n");
+		}
 
-		const remapSummary = await this.remapExistingKeys(apply);
-		if (remapSummary) lines.push(remapSummary);
+		const built = this.buildMergeEdits(apply);
+		if (built.skippedCollisions.length > 0) {
+			lines.push(
+				`⚠ ${built.skippedCollisions.length} 条撞键跳过未写入（标签已删，需手工处理）：`,
+			);
+			lines.push(built.skippedCollisions.slice(0, 5).join("\n"));
+		}
+		const edits = built.edits;
+
+		// 原子合并，失败重试一次；仍失败则把全部待写条目明细交给用户手动恢复。
+		let merged = await this.plugin.store.mutate(edits);
+		if (!merged.ok) merged = await this.plugin.store.mutate(edits);
+		if (!merged.ok) {
+			lines.push(`⚠ 清单合并失败（${merged.error ?? "未知错误"}）：标签已删除但条目未写入。`);
+			lines.push(`原始笔记备份在 ${apply.backupDir}/，可从中恢复标签；`);
+			lines.push("或手动把以下条目写入 reading-depth.json：");
+			lines.push(
+				edits
+					.filter((e) => e.depth !== null)
+					.slice(0, 30)
+					.map((e) => `  "${e.path}" :: "${e.key}": "${e.depth}"`)
+					.join("\n"),
+			);
+			return lines.join("\n");
+		}
+		lines.push(merged.changed ? "清单合并：已写入 ✓" : "清单合并：内容未变化 ✓");
+		if (built.rescueCount > 0) {
+			lines.push(`覆盖救援：${built.rescueCount} 条既有划分已搬到正确键 ✓`);
+		}
+		if (built.remapCount > 0) {
+			lines.push(`键重映射：${built.remapCount} 条既有划分已跟随新文本 ✓`);
+		}
 		return lines.join("\n");
 	}
 
 	/**
-	 * 键重映射（reviewer Blocker：迁移改变文本世界后，既有手工键会错位）。
-	 * 标签删除完成后，按执行时的新鲜内容把受影响的既有键改指正确标题。
+	 * 构建一次性原子合并的全部编辑：
+	 * 迁移写入（按最终文件状态重算键）+ 覆盖救援 + 既有键重映射。
+	 * 撞键命中对象级过滤——不写进清单（写了也绑错标题）。
 	 */
-	private async remapExistingKeys(apply: MigrationApplyResult): Promise<string | null> {
-		const remapEdits: Array<{ path: string; key: string; depth: Depth | null }> = [];
-		for (const [path, content] of apply.freshContents) {
+	private buildMergeEdits(apply: MigrationApplyResult): {
+		edits: Array<{ path: string; key: string; depth: Depth | null }>;
+		skippedCollisions: string[];
+		rescueCount: number;
+		remapCount: number;
+	} {
+		const collidedHits = new Set(
+			this.scan.hits.filter(
+				(hit) =>
+					hit.keyFromOccurrence &&
+					this.scan.collisions.some((c) => c.path === hit.path && c.key === hit.key),
+			),
+		);
+		const edits: Array<{ path: string; key: string; depth: Depth | null }> = [];
+		const skippedCollisions: string[] = [];
+		for (const hit of apply.appliedHits) {
+			if (collidedHits.has(hit)) {
+				skippedCollisions.push(`${hit.path} :: ${hit.key}`);
+				continue;
+			}
+			// 按最终文件状态重算键：陈旧行（标签没删掉）依然占用 occurrence，
+			// 键与实际渲染位置一致。
+			const finalContent = apply.finalContents.get(hit.path);
+			if (finalContent === undefined) continue;
+			const finalRow = scanMarkdownHeadings(finalContent).find((h) => h.line === hit.line);
+			if (!finalRow) continue;
+			edits.push({
+				path: hit.path,
+				key: this.plugin.store.canonicalKey(hit.path, finalRow.normalized, finalRow.occurrence),
+				depth: hit.depth,
+			});
+		}
+
+		// 覆盖救援 + 重映射：与迁移写入同一次 mutate 原子提交，中间态不落地。
+		let rescueCount = 0;
+		let remapCount = 0;
+		for (const [path, preContent] of apply.freshContents) {
 			const existing = this.plugin.store.data[path];
 			if (!existing) continue;
-			const writeKeys = new Set(
-				this.scan.hits.filter((h) => h.path === path).map((h) => h.key),
+			const writes = new Map(
+				this.scan.hits
+					.filter((h) => h.path === path)
+					.map((h) => [h.key, h.line] as [string, number]),
 			);
-			const remaps = computeMigrationKeyRemaps(content, Object.keys(existing), writeKeys);
+			const remaps = computeMigrationKeyRemaps(preContent, Object.keys(existing), writes);
 			for (const remap of remaps) {
 				const depth = asDepth(existing[remap.oldKey]);
 				if (!depth) continue;
-				// 目标键与迁移写入键冲突时让位：标签是迁移的真值源，
-				// 重映射绝不能覆盖它；让位的旧键成为失效条目可清理。
-				if (writeKeys.has(remap.newKey)) continue;
-				remapEdits.push({ path, key: remap.oldKey, depth: null });
-				remapEdits.push({ path, key: remap.newKey, depth });
+				edits.push({ path, key: remap.oldKey, depth: null });
+				edits.push({
+					path,
+					key: this.plugin.store.canonicalKey(path, remap.newKey, 1),
+					depth,
+				});
+				if (remap.rescue) rescueCount++;
+				else remapCount++;
 			}
 		}
-		if (remapEdits.length === 0) return null;
-		const remapped = await this.plugin.store.mutate(remapEdits);
-		if (!remapped.ok) {
-			return `⚠ 既有键重映射失败：${remapped.error ?? "未知错误"}（不影响迁移本体）`;
-		}
-		return `既有键重映射：${remapEdits.length / 2} 条已跟随新文本 ✓`;
+		return { edits, skippedCollisions, rescueCount, remapCount };
 	}
 
 	onClose(): void {

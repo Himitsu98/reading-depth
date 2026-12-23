@@ -26,7 +26,7 @@ await esbuild.build({
 	outfile: join(buildDir, "migration.mjs"),
 });
 
-const { removeTagsWithBackup, scanVaultForMigration } = await import(
+const { removeTagsWithBackup, scanVaultForMigration, scanMigrationTags } = await import(
 	pathToFileURL(join(buildDir, "migration.mjs")).href
 );
 
@@ -138,6 +138,19 @@ const ONE_TAG = "## x #精读\n正文\n";
 	check("成功文件的标签已删", written.get("ok.md") === "## a\n");
 	check("失败文件保持原样", written.get("bad.md") === "## b #精读\n");
 	check("appliedHits 只含成功文件", result.appliedHits.length === 1 && result.appliedHits[0].path === "ok.md");
+}
+
+
+// CRLF 文件：行比对按去 \r 口径，写回保留原换行风格（不自作主张改格式）。
+{
+	const crlfContent = "## a #精读\r\nbody\r\n";
+	const files = new Map([["crlf.md", crlfContent]]);
+	const { app, written } = makeVault(files);
+	const hit = scanMigrationTags(crlfContent, "crlf.md")[0];
+	const r = await removeTagsWithBackup(app, [hit]);
+	check("CRLF 文件标签正常删除", r.removedTags === 1);
+	const after = written.get("crlf.md");
+	check("CRLF 文件换行风格保留", typeof after === "string" && after.includes("\r") && !after.includes("#精读"), String(after).replace(/\r/g, "<CR>"));
 }
 
 console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURES`);

@@ -20,6 +20,27 @@ export function normalizeWhitespace(s: string): string {
 }
 
 /**
+ * HTML 实体解码：阅读模式 textContent 里 `&amp;` 是 `&`，
+ * 而编辑模式/metadataCache 是源文本——键空间必须统一。
+ * 只覆盖笔记标题里实际出现的常见命名实体与数值实体。
+ */
+export function decodeHtmlEntities(s: string): string {
+	// &amp; 必须最后解码：否则 `&amp;lt;`（源文本里表示字面 "&lt;"）
+	// 会被连环解码成 "<"——单遍语义下它应该停在 "&lt;"。
+	return s
+		.replace(/&lt;/g, "<")
+		.replace(/&gt;/g, ">")
+		.replace(/&quot;/g, '"')
+		.replace(/&#39;|&apos;/g, "'")
+		.replace(/&#(\d+);/g, (_, n) => {
+			const code = parseInt(n, 10);
+			return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _;
+		})
+		.replace(/&nbsp;/g, " ")
+		.replace(/&amp;/g, "&");
+}
+
+/**
  * 剥离行内 Markdown 标记，逼近阅读模式 DOM 的 textContent——
  * 编辑模式/切换命令拿到的是原始源码文本，阅读模式拿到的是渲染后文本，
  * 两边必须收敛到同一个键，否则 `## **A**` 这类标题跨模式匹配不上。
@@ -52,9 +73,9 @@ export function stripInlineMarkdown(s: string): string {
 	return out;
 }
 
-/** 规范化 + 剥行内标记的完整键管线：所有匹配/写入路径共用这一个函数。 */
+/** 规范化 + 剥行内标记 + 实体解码的完整键管线：所有匹配/写入路径共用这一个函数。 */
 export function normalizeHeadingKey(s: string): string {
-	return normalizeWhitespace(stripInlineMarkdown(s));
+	return normalizeWhitespace(decodeHtmlEntities(stripInlineMarkdown(s)));
 }
 
 /**  null-原型对象：清单键可以是任意用户文本（含 __proto__），普通对象字面量会被吞。 */
@@ -149,12 +170,25 @@ export function parseDepthFile(raw: string): ParsedDepthFile {
 				invalidDepthKeys: [],
 			};
 		}
+		// null 原型容器：键可以是任意用户文本（含 __proto__），
+		// 普通对象字面量赋值会被原型链吞掉。
 		const cleanEntries = emptyRecord<unknown>();
-		for (const [key, depth] of Object.entries(entries as Record<string, unknown>)) {
+		const seenNorms = new Map<string, string>();
+		for (const key of Object.keys(entries as Record<string, unknown>)) {
+			const depth = (entries as Record<string, unknown>)[key];
 			// 非法深度值原样保留：渲染层忽略它（asDepth 为 null），
 			// 但键与原值不丢，用户修复拼写后划分自动恢复。
 			cleanEntries[key] = depth;
 			if (!asDepth(depth)) invalidDepthKeys.push(`${path} :: ${key}`);
+			// 规范化冲突检测：a 与 a␣␣ 键序不同但查同一个标题，
+			// 生效的是后者且排序序列化会掩盖热更新——必须提示修复。
+			const norm = normalizeWhitespace(key);
+			const prior = seenNorms.get(norm);
+			if (prior !== undefined && prior !== key) {
+				invalidDepthKeys.push(`${path} :: ${key}（与「${prior}」规范化冲突，后者生效）`);
+			} else {
+				seenNorms.set(norm, key);
+			}
 		}
 		data[path] = cleanEntries;
 	}
@@ -170,7 +204,8 @@ function compareStrings(a: string, b: string): number {
 }
 
 export function serializeDepthData(data: DepthData): string {
-	const sorted: DepthData = {};
+	// null 原型容器：__proto__ 作为路径键/标题键时普通对象会吞键。
+	const sorted: DepthData = emptyRecord<Record<string, unknown>>();
 	for (const path of Object.keys(data).sort(compareStrings)) {
 		const entries = data[path];
 		const sortedEntries = emptyRecord<unknown>();
@@ -192,16 +227,19 @@ export function applyEdits(
 	base: DepthData,
 	edits: ReadonlyArray<{ path: string; key: string; depth: Depth | null }>,
 ): void {
+	// 两阶段应用：先全部删除、再全部写入。
+	// 交替执行会在重映射链（x#2→x#3、x#3→x#4）里把刚写入的值又删掉。
 	for (const edit of edits) {
-		if (edit.depth === null) {
-			const entries = base[edit.path];
-			if (!entries) continue;
-			delete entries[edit.key];
-			if (Object.keys(entries).length === 0) delete base[edit.path];
-		} else {
-			if (!base[edit.path]) base[edit.path] = {};
-			base[edit.path][edit.key] = edit.depth;
-		}
+		if (edit.depth !== null) continue;
+		const entries = base[edit.path];
+		if (!entries) continue;
+		delete entries[edit.key];
+		if (Object.keys(entries).length === 0) delete base[edit.path];
+	}
+	for (const edit of edits) {
+		if (edit.depth === null) continue;
+		if (!base[edit.path]) base[edit.path] = emptyRecord<unknown>();
+		base[edit.path][edit.key] = edit.depth;
 	}
 }
 
